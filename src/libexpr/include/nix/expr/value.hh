@@ -584,6 +584,13 @@ protected:
         return internalType;
     }
 
+    /** Whether the storage is currently occupied by `type`. */
+    template<InternalType type>
+    bool hasInternalType() const noexcept
+    {
+        return internalType == type;
+    }
+
 public:
 
     /* See the bit-packed implementation below for documentation.
@@ -762,6 +769,11 @@ class alignas(16)
         return static_cast<PrimaryDiscriminator>(p0 & discriminatorMask);
     }
 
+    static constexpr bool hasTypeBitsInSecondWord(PrimaryDiscriminator pd) noexcept
+    {
+        return pd == pdThunk || pd == pdPairOfPointers;
+    }
+
 public:
 
     /**
@@ -906,27 +918,29 @@ protected:
     /** Get internal type currently occupying the storage. */
     InternalType getInternalType() const noexcept
     {
-        switch (auto pd = getPrimaryDiscriminator()) {
-        case pdSingleDWord:
-            /* Payloads that only use up a single double word store
-               the full InternalType in the first byte. */
-            return InternalType(p0 & 0xff);
-        case pdThunk:
-            return static_cast<InternalType>(tThunk + ((p1 & discriminatorMask) << discriminatorBits));
-        case pdPending:
-            return tPending;
-        case pdAwaited:
-            return tAwaited;
-        case pdPairOfPointers:
-            return static_cast<InternalType>(tListSmall + ((p1 & discriminatorMask) << discriminatorBits));
-        /* The order must match that of the enumerations defined in InternalType. */
-        case pdListN:
-        case pdString:
-        case pdPath:
-            return static_cast<InternalType>(tListN + (pd - pdListN));
-        [[unlikely]] default:
-            nixUnreachableWhenHardened();
-        }
+        auto pd = getPrimaryDiscriminator();
+        /* Payloads that only use up a single double word store
+           the full InternalType in the first byte. */
+        if (pd == pdSingleDWord)
+            return static_cast<InternalType>(p0 & 0xff);
+        if (hasTypeBitsInSecondWord(pd))
+            return static_cast<InternalType>(pd | ((p1 & discriminatorMask) << discriminatorBits));
+        return static_cast<InternalType>(pd);
+    }
+
+    /**
+     * Whether the storage is currently occupied by `type`. This is cheaper than comparing `getInternalType()`.
+     */
+    template<InternalType type>
+    bool hasInternalType() const noexcept
+    {
+        constexpr auto pd = static_cast<PrimaryDiscriminator>(type & discriminatorMask);
+        if constexpr (pd == pdSingleDWord)
+            return (p0 & 0xff) == type;
+        else if constexpr (hasTypeBitsInSecondWord(pd))
+            return getPrimaryDiscriminator() == pd && (p1 & discriminatorMask) == (type >> discriminatorBits);
+        else
+            return getPrimaryDiscriminator() == pd;
     }
 
 #define NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS(TYPE, ENCODE, MEMBER_A, MEMBER_B)                \
@@ -1429,13 +1443,13 @@ private:
     template<InternalType... discriminator>
     bool isa() const noexcept
     {
-        return ((getInternalType() == discriminator) || ...);
+        return (hasInternalType<discriminator>() || ...);
     }
 
     template<typename T>
     T getStorage() const noexcept
     {
-        if (getInternalType() != detail::payloadTypeToInternalType<T>) [[unlikely]]
+        if (!hasInternalType<detail::payloadTypeToInternalType<T>>()) [[unlikely]]
             nixUnreachableWhenHardened();
         T out;
         ValueStorage::getStorage(out);
@@ -1557,6 +1571,18 @@ public:
     inline bool isPrimOpApp() const
     {
         return isa<tPrimOpApp>();
+    }
+
+    // type() == nAttrs
+    inline bool isAttrs() const
+    {
+        return isa<tAttrs>();
+    }
+
+    // type() == nBool
+    inline bool isBool() const
+    {
+        return isa<tBool>();
     }
 
     inline bool isFailed() const

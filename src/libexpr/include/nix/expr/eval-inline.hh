@@ -281,7 +281,7 @@ inline void EvalState::forceAttrs(Value & v, Callable getPos, std::string_view e
 {
     PosIdx pos = getPos();
     forceValue(v, pos);
-    if (v.type() != nAttrs) {
+    if (!v.isAttrs()) {
         error<TypeError>("expected a set but found %1%: %2%", showType(v), ValuePrinter(*this, v, errorPrintOptions))
             .withTrace(pos, errorCtx)
             .debugThrow();

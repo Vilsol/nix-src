@@ -1453,7 +1453,7 @@ inline bool EvalState::evalBool(Env & env, Expr * e, std::string_view errorCtx)
     try {
         Value v;
         e->eval(*this, env, v);
-        if (v.type() != nBool)
+        if (!v.isBool())
             throwNotBool(*this, v, env, *e, pos);
         return v.boolean();
     } catch (Error & e) {
@@ -1467,7 +1467,7 @@ inline void EvalState::evalAttrs(Env & env, Expr * e, Value & v, std::string_vie
     PosIdx pos = e->getPos();
     try {
         e->eval(*this, env, v);
-        if (v.type() != nAttrs)
+        if (!v.isAttrs())
             error<TypeError>(
                 "expected a set but found %1%: %2%", showType(v), ValuePrinter(*this, v, errorPrintOptions))
                 .withFrame(env, *e)
@@ -1840,7 +1840,7 @@ void ExprSelect::eval(EvalState & state, Env & env, Value & v)
             auto name = getName(i, state, env);
             if (def) {
                 state.forceValue(*vAttrs, pos);
-                if (vAttrs->type() != nAttrs || !(j = vAttrs->attrs()->get(name))) {
+                if (!vAttrs->isAttrs() || !(j = vAttrs->attrs()->get(name))) {
                     def->eval(state, env, v);
                     return;
                 }
@@ -1896,7 +1896,7 @@ void ExprOpHasAttr::eval(EvalState & state, Env & env, Value & v)
         state.forceValue(*vAttrs, getPos());
         const Attr * j;
         auto name = getName(i, state, env);
-        if (vAttrs->type() == nAttrs && (j = vAttrs->attrs()->get(name))) {
+        if (vAttrs->isAttrs() && (j = vAttrs->attrs()->get(name))) {
             vAttrs = j->value;
         } else {
             v.mkBool(false);
@@ -2217,7 +2217,7 @@ void EvalState::callFunction(Value & fun, std::span<Value * const> args, Value &
             }
         }
 
-        else if (vCur.type() == nAttrs && (functor = vCur.attrs()->get(s.functor))) {
+        else if (vCur.isAttrs() && (functor = vCur.attrs()->get(s.functor))) {
             callFunctor(*this, vCur, *functor, args[0], pos);
             args = args.subspan(1);
         }
@@ -2269,7 +2269,7 @@ void EvalState::autoCallFunction(const Bindings & args, Value & fun, Value & res
 
     forceValue(fun, pos);
 
-    if (fun.type() == nAttrs) {
+    if (fun.isAttrs()) {
         auto found = fun.attrs()->get(s.functor);
         if (found) {
             Value * v = allocValue();
@@ -2598,7 +2598,7 @@ void EvalState::forceValueDeep(Value & v)
 
         state.forceValue(v, v.determinePos(noPos));
 
-        if (v.type() == nAttrs) {
+        if (v.isAttrs()) {
             for (auto & i : *v.attrs())
                 try {
                     // If the value is a thunk, we're evaling. Otherwise no trace necessary.
@@ -2673,7 +2673,7 @@ bool EvalState::forceBool(Value & v, const PosIdx pos, std::string_view errorCtx
 {
     try {
         forceValue(v, pos);
-        if (v.type() != nBool)
+        if (!v.isBool())
             error<TypeError>(
                 "expected a Boolean but found %1%: %2%", showType(v), ValuePrinter(*this, v, errorPrintOptions))
                 .atPos(pos)
@@ -2698,7 +2698,7 @@ const Attr * EvalState::getAttr(Symbol attrSym, const Bindings * attrSet, std::s
 
 bool EvalState::isFunctor(const Value & fun) const
 {
-    return fun.type() == nAttrs && fun.attrs()->get(s.functor);
+    return fun.isAttrs() && fun.attrs()->get(s.functor);
 }
 
 void EvalState::forceFunction(Value & v, const PosIdx pos, std::string_view errorCtx)
@@ -2772,7 +2772,7 @@ std::string_view EvalState::forceStringNoCtx(Value & v, const PosIdx pos, std::s
 
 bool EvalState::isDerivation(Value & v)
 {
-    if (v.type() != nAttrs)
+    if (!v.isAttrs())
         return false;
     auto i = v.attrs()->get(s.type);
     if (!i)
@@ -2907,13 +2907,13 @@ BackedStringView EvalState::coerceToString(
         return coercePathToString(*this, pos, v, context, copyToStore);
     }
 
-    if (v.type() == nAttrs) {
+    if (v.isAttrs()) {
         return peelToStringOutPath(
             pos,
             v,
             /*checkToStringReturn=*/false, // Historical quirk
             [&](Value * peeled, bool) -> BackedStringView {
-                if (peeled->type() == nAttrs)
+                if (peeled->isAttrs())
                     throwCannotCoerce(*this, *peeled, pos, errorCtx);
                 /* `canonicalizePath=false` is `ExprConcat`'s hack for
                    preserving the trailing slash on source-parsed path
