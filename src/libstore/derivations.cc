@@ -1,6 +1,7 @@
 #include "nix/store/derivations.hh"
 #include "nix/store/derivation-options.hh"
 #include "nix/store/derivation/aterm.hh"
+#include "nix/store/derivation/instantiation.hh"
 #include "nix/store/derivation/masked.hh"
 #include "nix/store/downstream-placeholder.hh"
 #include "nix/store/store-api.hh"
@@ -366,12 +367,9 @@ bool hasDynamicDrvDep(const std::set<SingleDerivedPath> & inputs)
 template<bool fillIn>
 static void processDerivationOutputPaths(
     const StoreDirConfig & store,
-    /* A `ReadDerivation` for `Full`, and `std::monostate` for `Basic`,
-       which has no input derivations to look one up for. Taking it as a
-       type parameter rather than an optional means the `Basic` case
-       cannot use it even by mistake: the branch that would is never
-       instantiated. */
-    auto && readDerivation,
+    /* Computes the hash of the fully masked derivation, `std::nullopt`
+       if it is deferred. */
+    auto && computeMaskedHash,
     auto && drv,
     std::string_view drvName)
 {
@@ -402,21 +400,9 @@ static void processDerivationOutputPaths(
     std::optional<std::optional<Hash>> maskedHash;
 
     auto maskHash = [&]() -> const std::optional<Hash> & {
-        if (!maskedHash) {
-            // somewhat expensive so we do lazily
-            if constexpr (std::is_same_v<std::decay_t<decltype(drv)>, derivation::Basic>) {
-                /* A resolved derivation has no input derivations to
-                   substitute, so this cannot fail, and needs no
-                   lookup. */
-                maskedHash.emplace(
-                    derivation::masked::hashDerivation(store, derivation::masked::fullyMaskDerivation(store, drv)));
-            } else {
-                auto maskedDerivation = derivation::masked::fullyMaskDerivation(store, readDerivation, drv);
-                maskedHash = maskedDerivation
-                                 ? std::optional{derivation::masked::hashDerivation(store, *maskedDerivation)}
-                                 : std::nullopt;
-            }
-        }
+        // somewhat expensive so we do lazily
+        if (!maskedHash)
+            maskedHash.emplace(computeMaskedHash());
         return *maskedHash;
     };
 
@@ -559,6 +545,22 @@ static void processDerivationOutputPaths(
     }
 }
 
+static std::optional<Hash> hashFullyMasked(const Basic & drv, const StoreDirConfig & store)
+{
+    /* A resolved derivation has no input derivations to substitute, so
+       this cannot fail, and needs no lookup. */
+    return masked::hashDerivation(store, masked::fullyMaskDerivation(store, drv));
+}
+
+static std::optional<Hash>
+hashFullyMasked(const Full & drv, const StoreDirConfig & store, ReadDerivation & readDerivation)
+{
+    auto maskedDerivation = masked::fullyMaskDerivation(store, readDerivation, drv);
+    if (!maskedDerivation)
+        return std::nullopt;
+    return masked::hashDerivation(store, *maskedDerivation);
+}
+
 template<typename Inputs>
 void checkInvariants(
     const Derivation<Inputs, Output> & drv,
@@ -593,12 +595,13 @@ template void checkInvariants(
 
 void checkInvariants(const Basic & drv, const StoreDirConfig & store)
 {
-    processDerivationOutputPaths<false>(store, std::monostate{}, drv, drv.name);
+    processDerivationOutputPaths<false>(store, [&] { return hashFullyMasked(drv, store); }, drv, drv.name);
 }
 
 void checkInvariants(const Full & drv, const StoreDirConfig & store, ReadDerivation & readDerivation)
 {
-    processDerivationOutputPaths<false>(store, readDerivation, drv, drv.name);
+    processDerivationOutputPaths<false>(
+        store, [&] { return hashFullyMasked(drv, store, readDerivation); }, drv, drv.name);
 }
 
 void checkInvariants(const Full & drv, Store & store)
@@ -614,18 +617,52 @@ ReadDerivation readInvalid(Store & store)
 
 void fillInOutputPaths(Basic & drv, const StoreDirConfig & store)
 {
-    processDerivationOutputPaths<true>(store, std::monostate{}, drv, drv.name);
+    processDerivationOutputPaths<true>(store, [&] { return hashFullyMasked(drv, store); }, drv, drv.name);
 }
 
 void fillInOutputPaths(Full & drv, const StoreDirConfig & store, ReadDerivation & readDerivation)
 {
-    processDerivationOutputPaths<true>(store, readDerivation, drv, drv.name);
+    processDerivationOutputPaths<true>(
+        store, [&] { return hashFullyMasked(drv, store, readDerivation); }, drv, drv.name);
 }
 
 void fillInOutputPaths(Full & drv, Store & store)
 {
     auto readDerivation = readInvalid(store);
     fillInOutputPaths(drv, store, readDerivation);
+}
+
+Instantiation::Instantiation(Full & drv, Store & store)
+    : drv(drv)
+    , store(store)
+    , renderer(drv, store)
+{
+}
+
+std::optional<Hash> Instantiation::hashMasked(bool maskOutputs)
+{
+    if (!maskedInputDrvs) {
+        auto readDerivation = readInvalid(store);
+        maskedInputDrvs.emplace(masked::maskInputDrvs(store, readDerivation, renderer.inputs, drv.name));
+    }
+    if (!*maskedInputDrvs)
+        return std::nullopt;
+    return renderer.hashMasked(**maskedInputDrvs, maskOutputs);
+}
+
+void Instantiation::fillInOutputPaths()
+{
+    processDerivationOutputPaths<true>(store, [&] { return hashMasked(/*maskOutputs=*/true); }, drv, drv.name);
+}
+
+std::string Instantiation::unparse()
+{
+    return renderer.unparse();
+}
+
+masked::MaskedHash Instantiation::hashInput()
+{
+    return masked::hashInput(store, drv, [&] { return hashMasked(/*maskOutputs=*/false); });
 }
 
 std::optional<FullInputAddressed>

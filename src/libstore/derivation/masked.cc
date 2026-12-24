@@ -75,6 +75,20 @@ static bool inputMasked(
         res.raw);
 }
 
+std::optional<HashInputs::DrvMap> maskInputDrvs(
+    const StoreDirConfig & store, ReadDerivation & readDerivation, const FullInputs & inputs, std::string_view drvName)
+{
+    HashInputs::DrvMap masked;
+    for (auto & [drvPath, node] : inputs.drvs.map) {
+        /* Need to build and resolve dynamic derivations first */
+        if (!node.childMap.empty())
+            return std::nullopt;
+        if (inputMasked(store, readDerivation, masked, drvPath, node.value, drvName))
+            return std::nullopt;
+    }
+    return masked;
+}
+
 /**
  * Input masking: replace each input derivation store path with its masked
  * hash, producing the intermediate form whose ATerm is hashed.
@@ -92,11 +106,15 @@ template<typename Out>
 static std::optional<Drv<Out>>
 maskInputDrvs(const StoreDirConfig & store, ReadDerivation & readDerivation, Derivation<FullInputs, Out> drv)
 {
-    Drv<Out> masked{
+    auto inputDrvs = maskInputDrvs(store, readDerivation, drv.inputs, drv.name);
+    if (!inputDrvs)
+        return std::nullopt;
+
+    return Drv<Out>{
         .outputs = std::move(drv.outputs),
         .inputs{
             .srcs = std::move(drv.inputs.srcs),
-            .drvs = {},
+            .drvs = {std::move(*inputDrvs)},
         },
         .platform = std::move(drv.platform),
         .builder = std::move(drv.builder),
@@ -105,16 +123,6 @@ maskInputDrvs(const StoreDirConfig & store, ReadDerivation & readDerivation, Der
         .structuredAttrs = std::move(drv.structuredAttrs),
         .name = std::move(drv.name),
     };
-
-    for (auto & [drvPath, node] : drv.inputs.drvs.map) {
-        /* Need to build and resolve dynamic derivations first */
-        if (!node.childMap.empty())
-            return std::nullopt;
-        if (inputMasked(store, readDerivation, masked.inputs.drvs.map, drvPath, node.value, masked.name))
-            return std::nullopt;
-    }
-
-    return masked;
 }
 
 /* See the header for interface details. These are the implementation details.
@@ -145,7 +153,7 @@ maskInputDrvs(const StoreDirConfig & store, ReadDerivation & readDerivation, Der
  * - `DeferredDrv` for deferred, non-fixed CA, or impure derivations
  * - `DrvHash` for regular input-addressed derivations
  */
-MaskedHash hashInput(const StoreDirConfig & store, ReadDerivation & readDerivation, const Full & drv)
+MaskedHash hashInput(const StoreDirConfig & store, const Full & drv, fun<std::optional<Hash>()> hashInputMasked)
 {
     /* Return a fixed hash for fixed-output derivations. */
     if (type(drv).isFixed()) {
@@ -167,15 +175,22 @@ MaskedHash hashInput(const StoreDirConfig & store, ReadDerivation & readDerivati
         if (!std::get_if<Output::InputAddressed>(&output.raw))
             return MaskedHash::DeferredDrv{};
 
-    auto inputAddressingMasked = maskInputDrvs(
-        store,
-        readDerivation,
-        drv.mapOutputs([](const Output & output) { return std::get<Output::InputAddressed>(output.raw); })
-            .mapInputs([](const std::set<SingleDerivedPath> & inputs) { return FullInputs::fromSet(inputs); }));
-    if (!inputAddressingMasked)
+    auto hash = hashInputMasked();
+    if (!hash)
         return MaskedHash::DeferredDrv{};
 
-    return hashString(HashAlgorithm::SHA256, unparse(*inputAddressingMasked, store));
+    return *hash;
+}
+
+MaskedHash hashInput(const StoreDirConfig & store, ReadDerivation & readDerivation, const Full & drv)
+{
+    return hashInput(store, drv, [&]() -> std::optional<Hash> {
+        Renderer renderer{drv, store};
+        auto inputDrvs = maskInputDrvs(store, readDerivation, renderer.inputs, drv.name);
+        if (!inputDrvs)
+            return std::nullopt;
+        return renderer.hashMasked(*inputDrvs, /*maskOutputs=*/false);
+    });
 }
 
 MaskedHash hashInput(Store & store, const Full & drv)

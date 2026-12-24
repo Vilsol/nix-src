@@ -2,6 +2,7 @@
 #include "nix/store/derivations.hh"
 #include "nix/store/derivation-options.hh"
 #include "nix/store/derivation/aterm.hh"
+#include "nix/store/derivation/instantiation.hh"
 #include "nix/store/derivation/masked.hh"
 #include "nix/store/downstream-placeholder.hh"
 #include "nix/expr/eval-inline.hh"
@@ -1930,6 +1931,8 @@ static void derivationStrictInternal(
 
     drv.applyRewrites(rewrites);
 
+    derivation::Instantiation instantiation{drv, *state.store};
+
     /* Do we have all required attributes? */
     if (drv.builder == "")
         state.error<EvalError>("required attribute 'builder' missing").atPos(v).debugThrow();
@@ -2015,14 +2018,22 @@ static void derivationStrictInternal(
             drv.outputs.insert_or_assign(i, DerivationOutput::Deferred{});
         }
 
-        fillInOutputPaths(drv, *state.store);
+        instantiation.fillInOutputPaths();
     }
 
     /* Write the resulting term into the Nix store directory. The
        writer handles read-only mode (in which case nothing is written,
        which users commonly rely on to speed up evaluation in contexts
        where they don't actually want to build anything). */
-    auto drvPath = state.store->writeDerivation(*state.asyncPathWriter, drv, state.repair, provenance);
+    StorePathSet references;
+    for (const auto & input : drv.inputs)
+        references.insert(input.getBaseStorePath());
+    auto drvPath = state.asyncPathWriter->addPath(
+        instantiation.unparse(),
+        concatStrings(drv.name, drvExtension),
+        std::move(references),
+        state.repair,
+        provenance);
     auto drvPathS = state.store->printStorePath(drvPath);
 
     printMsg(lvlChatty, "instantiated '%1%' -> '%2%'", drvName, drvPathS);
@@ -2031,7 +2042,7 @@ static void derivationStrictInternal(
        case we don't actually write store derivations, so we can't
        read them later. */
     {
-        auto h = derivation::masked::hashInput(*state.store, drv);
+        auto h = instantiation.hashInput();
         derivation::masked::hashes.insert_or_assign(drvPath, std::move(h));
     }
 

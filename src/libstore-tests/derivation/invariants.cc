@@ -2,6 +2,7 @@
 #include <nlohmann/json.hpp>
 
 #include "nix/store/derivations.hh"
+#include "nix/store/derivation/instantiation.hh"
 #include "nix/store/tests/libstore.hh"
 #include "nix/store/dummy-store-impl.hh"
 #include "nix/util/tests/json-characterization.hh"
@@ -87,6 +88,74 @@ TEST_F(FillInOutputPathsTest, fillsDeferredOutputs_emptyStringEnvVar)
 
     // Environment variable should be filled in
     EXPECT_EQ(drv.env.at("out"), store->printStorePath(output.path));
+}
+
+/* `Instantiation` must give the same results as the functions it
+   replaces. */
+TEST_F(FillInOutputPathsTest, instantiationMatchesSeparateSteps)
+{
+    auto check = [&](Derivation drv, bool fillIn = true) {
+        auto expected = drv;
+        derivation::Instantiation instantiation{drv, *store};
+        if (fillIn) {
+            fillInOutputPaths(expected, *store);
+            instantiation.fillInOutputPaths();
+        }
+        EXPECT_EQ(drv, expected);
+        auto text = unparse(expected, *store);
+        EXPECT_EQ(instantiation.unparse(), text);
+        EXPECT_EQ(instantiation.hashInput(), derivation::masked::hashInput(*store, expected));
+        // Still the same when used once more
+        EXPECT_EQ(instantiation.unparse(), text);
+        return store->writeDerivation(expected, NoRepair);
+    };
+
+    auto built = [](const StorePath & drvPath, std::string output) {
+        return SingleDerivedPath::Built{.drvPath = makeConstantStorePathRef(drvPath), .output = std::move(output)};
+    };
+
+    Derivation drv{
+        .outputs = {{"out", DerivationOutput::Deferred{}}},
+        .platform = "x86_64-linux",
+        .builder = "/bin/sh",
+        .env = {{"out", ""}},
+        .name = "leaf",
+    };
+    auto leaf = check(drv);
+
+    drv.name = "outputs";
+    drv.outputs = {{"dev", DerivationOutput::Deferred{}}, {"out", DerivationOutput::Deferred{}}};
+    drv.inputs = {built(leaf, "out"), SingleDerivedPath::Opaque{leaf}};
+    drv.builder = "/bin/\"\\";
+    drv.args = {"-c", "echo \"a\nb\" \\ \t\r", ""};
+    drv.env = {{"", "x"}, {"dev", ""}, {"out", ""}, {"a\"b", "0123456789abcde\"0123456789abcdef"}, {"zz", "é"}};
+    auto outputs = check(drv);
+
+    // In the first, a middle, and the last position
+    for (auto name : {"A", "_", "a", "zz"}) {
+        drv.name = "structured";
+        drv.inputs = {built(leaf, "out"), built(outputs, "dev"), built(outputs, "out")};
+        drv.env = {{"dev", ""}, {"out", ""}, {name, "x"}};
+        drv.structuredAttrs = StructuredAttrs{{{"b", 1.5}, {"a", nlohmann::json::array({"\"\n", nullptr})}}};
+        check(drv);
+    }
+    drv.env = {{"dev", ""}, {"out", ""}};
+    drv.structuredAttrs = StructuredAttrs::parse(R"({ "b" : 1, "a": 2 })");
+    check(drv);
+
+    // Deferred, because an input is
+    drv.inputs.insert(built(makeCAFloatingDependency("ca-dep"), "out"));
+    check(drv);
+
+    drv.name = "fixed";
+    drv.outputs = {
+        {"out",
+         DerivationOutput::CAFixed{
+             .ca = {
+                 .method = ContentAddressMethod::Raw::NixArchive,
+                 .hash = hashString(HashAlgorithm::SHA256, "x"),
+             }}}};
+    check(drv, /*fillIn=*/false);
 }
 
 TEST_F(FillInOutputPathsTest, fillsDeferredOutputs_empty_string_var)

@@ -767,26 +767,26 @@ static void unparseOutput(
 }
 
 /**
- * This one, unlike the public one, is polymorphic on the output parameter to
- * support the masked hash intermediate form.
+ * Print everything up to and including the input derivations.
+ *
+ * @param printOutput Called with the name and value of each output.
  */
-template<typename Inputs, typename Out>
-    requires RenderableDerivation<Inputs, Out>
-std::string unparse(const Derivation<Inputs, Out> & drv, const StoreDirConfig & store, bool supportWindowsStoreDir)
+static void unparseStart(
+    const StoreDirConfig & store,
+    std::string & s,
+    const auto & outputs,
+    auto printOutput,
+    const auto & inputDrvs,
+    bool dynDrvDep,
+    bool supportWindowsStoreDir)
 {
     using namespace std::literals::string_view_literals;
-
-    std::string s;
-    s.reserve(65536);
 
     /* Use older unversioned form if possible, for wider compat. Use
        newer form only if we need it, which we do for
        `Xp::DynamicDerivations`. (The masked hash intermediate form
        never has dynamic inputs; they are resolved away before it is
        constructed.) */
-    bool dynDrvDep = false;
-    if constexpr (std::is_same_v<Inputs, FullInputs>)
-        dynDrvDep = hasDynamicDrvDep(drv.inputs);
     if (dynDrvDep) {
         s += "DrvWithVersion("sv;
         // Only version we have so far
@@ -796,23 +796,31 @@ std::string unparse(const Derivation<Inputs, Out> & drv, const StoreDirConfig & 
         s += "Derive("sv;
     }
 
-    printMap(
-        s,
-        drv.outputs,
-        [&](const auto & outputName) { printUnquotedString(s, outputName); },
-        [&](const auto & outputName, const auto & output) {
-            unparseOutput(store, s, output, drv.name, outputName, supportWindowsStoreDir);
-        });
+    printMap(s, outputs, [&](const auto & outputName) { printUnquotedString(s, outputName); }, printOutput);
 
     s += ',';
     printMap(
         s,
-        drv.inputs.drvs.map,
+        inputDrvs,
         [&](const auto & key) { printKey(store, s, key, supportWindowsStoreDir); },
         [&](const auto &, const auto & node) { unparseDerivedPathMapNode(store, s, node); });
+}
 
+/**
+ * Print everything after the input derivations.
+ *
+ * @param printValue Called with the name and value of each environment variable.
+ */
+static void unparseRest(
+    const StoreDirConfig & store,
+    std::string & s,
+    const auto & drv,
+    const StorePathSet & inputSrcs,
+    auto printValue,
+    bool supportWindowsStoreDir)
+{
     s += ',';
-    printStorePaths(store, s, drv.inputs.srcs, supportWindowsStoreDir);
+    printStorePaths(store, s, inputSrcs, supportWindowsStoreDir);
 
     s += ',';
     printUnquotedString(s, drv.platform);
@@ -823,24 +831,77 @@ std::string unparse(const Derivation<Inputs, Out> & drv, const StoreDirConfig & 
 
     s += ',';
 
-    auto unparseEnv = [&](const StringPairs & atermEnv) {
-        printMap(
-            s,
-            atermEnv,
-            [&](const auto & name) { printString(s, name); },
-            [&](const auto &, const auto & value) { printString(s, value); });
-    };
-
     StructuredAttrs::checkKeyNotInUse(drv.env);
+
+    /* The structured attributes are one more variable, in its place in
+       the order of names. */
+    auto structuredAttrsPos = drv.env.end();
+    std::string json;
     if (drv.structuredAttrs) {
-        StringPairs scratch = drv.env;
-        scratch.insert(drv.structuredAttrs->unparse());
-        unparseEnv(scratch);
-    } else {
-        unparseEnv(drv.env);
+        structuredAttrsPos = drv.env.lower_bound(StructuredAttrs::envVarName);
+        if (!drv.structuredAttrs->verbatim)
+            json = drv.structuredAttrs->unparse().second;
     }
 
-    s += ')';
+    bool first = true;
+    auto printVariable = [&](std::string_view name, auto && printValue) {
+        if (first)
+            first = false;
+        else
+            s += ',';
+        s += '(';
+        printString(s, name);
+        s += ',';
+        printValue();
+        s += ')';
+    };
+
+    s += '[';
+    for (auto i = drv.env.begin();; ++i) {
+        if (drv.structuredAttrs && i == structuredAttrsPos)
+            printVariable(StructuredAttrs::envVarName, [&] {
+                printString(s, drv.structuredAttrs->verbatim ? *drv.structuredAttrs->verbatim : json);
+            });
+        if (i == drv.env.end())
+            break;
+        printVariable(i->first, [&] { printValue(i->first, i->second); });
+    }
+    s += "])";
+}
+
+/**
+ * This one, unlike the public one, is polymorphic on the output parameter to
+ * support the masked hash intermediate form.
+ */
+template<typename Inputs, typename Out>
+    requires RenderableDerivation<Inputs, Out>
+std::string unparse(const Derivation<Inputs, Out> & drv, const StoreDirConfig & store, bool supportWindowsStoreDir)
+{
+    std::string s;
+    s.reserve(65536);
+
+    bool dynDrvDep = false;
+    if constexpr (std::is_same_v<Inputs, FullInputs>)
+        dynDrvDep = hasDynamicDrvDep(drv.inputs);
+
+    unparseStart(
+        store,
+        s,
+        drv.outputs,
+        [&](const auto & outputName, const auto & output) {
+            unparseOutput(store, s, output, drv.name, outputName, supportWindowsStoreDir);
+        },
+        drv.inputs.drvs.map,
+        dynDrvDep,
+        supportWindowsStoreDir);
+
+    unparseRest(
+        store,
+        s,
+        drv,
+        drv.inputs.srcs,
+        [&](const auto &, const auto & value) { printString(s, value); },
+        supportWindowsStoreDir);
 
     return s;
 }
@@ -863,6 +924,79 @@ std::string unparse(
 template std::string unparse(const Full & drv, const StoreDirConfig & store, bool);
 template std::string unparse(const FullDeferred & drv, const StoreDirConfig & store, bool);
 template std::string unparse(const FullInputAddressed & drv, const StoreDirConfig & store, bool);
+
+Renderer::Renderer(const Full & drv, const StoreDirConfig & store, bool supportWindowsStoreDir)
+    : drv(drv)
+    , store(store)
+    , supportWindowsStoreDir(supportWindowsStoreDir)
+    , inputs(FullInputs::fromSet(drv.inputs))
+{
+}
+
+void Renderer::render(auto && sink, const auto & inputDrvs, bool dynDrvDep, bool maskOutputs)
+{
+    if (rest.empty())
+        unparseRest(
+            store,
+            rest,
+            drv,
+            inputs.srcs,
+            [&](const auto & name, const auto & value) {
+                if (drv.outputs.contains(name))
+                    gaps.push_back({rest.size(), value});
+                else
+                    printString(rest, value);
+            },
+            supportWindowsStoreDir);
+
+    std::string s;
+    unparseStart(
+        store,
+        s,
+        drv.outputs,
+        [&](const auto & outputName, const auto & output) {
+            if (maskOutputs)
+                unparseOutput(store, s, Output::Deferred{}, drv.name, outputName, supportWindowsStoreDir);
+            else
+                unparseOutput(store, s, output, drv.name, outputName, supportWindowsStoreDir);
+        },
+        inputDrvs,
+        dynDrvDep,
+        supportWindowsStoreDir);
+    sink(s);
+
+    size_t done = 0;
+    for (auto & gap : gaps) {
+        sink(std::string_view(rest).substr(done, gap.pos - done));
+        s.clear();
+        printString(s, maskOutputs ? std::string_view{} : gap.value);
+        sink(s);
+        done = gap.pos;
+    }
+    sink(std::string_view(rest).substr(done));
+}
+
+std::string Renderer::unparse()
+{
+    std::string s;
+    render(
+        [&](std::string_view part) {
+            if (s.empty())
+                s.reserve(part.size() + rest.size() + gaps.size() * 256);
+            s += part;
+        },
+        inputs.drvs.map,
+        hasDynamicDrvDep(inputs),
+        /*maskOutputs=*/false);
+    return s;
+}
+
+Hash Renderer::hashMasked(const masked::HashInputs::DrvMap & inputDrvs, bool maskOutputs)
+{
+    HashSink sink(HashAlgorithm::SHA256);
+    render([&](std::string_view part) { sink(part); }, inputDrvs, /*dynDrvDep=*/false, maskOutputs);
+    return sink.finish().hash;
+}
 
 /* --------------------------------------------------------------------------
    Wire protocol serialisation

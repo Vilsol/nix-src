@@ -3,6 +3,7 @@
 
 #include "nix/store/derivations.hh"
 #include "nix/store/derivation/full-inputs.hh"
+#include "nix/store/derivation/masked.hh"
 
 namespace nix {
 
@@ -43,10 +44,6 @@ unparse(const FullDeferred & drv, const StoreDirConfig & store, bool supportWind
 extern template std::string
 unparse(const FullInputAddressed & drv, const StoreDirConfig & store, bool supportWindowsStoreDir);
 
-namespace masked {
-struct HashInputs;
-}
-
 /**
  * The derivation shapes `unparse` below can print: with the inputs
  * already flattened (`FullInputs`), or with them replaced by their
@@ -83,6 +80,65 @@ std::string unparse(
     const Derivation<Inputs, Out> & drv,
     const StoreDirConfig & store,
     bool supportWindowsStoreDir = defaultSupportWindowsStoreDir);
+
+/**
+ * Prints a derivation more than once, with other output paths or other
+ * names for its input derivations, but renders only once what stays the
+ * same.
+ *
+ * After the first use only the output paths may change: those in
+ * `outputs`, and the values of the environment variables that are named
+ * after an output. The inputs must not change at all.
+ */
+class Renderer
+{
+    const Full & drv;
+    const StoreDirConfig & store;
+    const bool supportWindowsStoreDir;
+
+    /**
+     * Everything after the input derivations, without the values of the
+     * variables that are named after an output.
+     */
+    std::string rest;
+
+    struct Gap
+    {
+        size_t pos;
+        const std::string & value;
+    };
+
+    /**
+     * Where these values belong, in ascending order.
+     */
+    std::vector<Gap> gaps;
+
+    void render(auto && sink, const auto & inputDrvs, bool dynDrvDep, bool maskOutputs);
+
+public:
+    /**
+     * `drv.inputs`, by derivation.
+     */
+    const FullInputs inputs;
+
+    /**
+     * Refers to `drv` and `store`, does not copy them.
+     */
+    Renderer(
+        const Full & drv, const StoreDirConfig & store, bool supportWindowsStoreDir = defaultSupportWindowsStoreDir);
+
+    /**
+     * The same as `unparse(drv, store)`.
+     */
+    std::string unparse();
+
+    /**
+     * The same as `masked::hashDerivation` of the derivation with
+     * `inputDrvs` in place of its input derivations and, if
+     * `maskOutputs` is set, without its output paths.
+     */
+    Hash hashMasked(const masked::HashInputs::DrvMap & inputDrvs, bool maskOutputs);
+};
 
 /**
  * Read a derivation from a file.

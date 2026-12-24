@@ -2,6 +2,7 @@
 ///@file
 
 #include "nix/store/derivations.hh"
+#include "nix/store/derivation/full-inputs.hh"
 #include "nix/util/fun.hh"
 
 #include <boost/unordered/concurrent_flat_map_fwd.hpp>
@@ -176,6 +177,24 @@ extern Hashes hashes;
 MaskedHash hashInput(const StoreDirConfig & store, ReadDerivation & readDerivation, const Full & drv);
 
 MaskedHash hashInput(Store & store, const Full & drv);
+
+/**
+ * Like the above, but for callers that have their own way to hash the
+ * input-masked derivation.
+ *
+ * @param hashInputMasked Is only called for input-addressed derivations.
+ * Returns `std::nullopt` if `maskInputDrvs` does.
+ */
+MaskedHash hashInput(const StoreDirConfig & store, const Full & drv, fun<std::optional<Hash>()> hashInputMasked);
+
+/**
+ * Replace each input derivation with its own masked hash.
+ *
+ * Returns `std::nullopt` if any input is deferred (depends on a CA or
+ * dynamic derivation whose outputs are not yet known).
+ */
+std::optional<HashInputs::DrvMap> maskInputDrvs(
+    const StoreDirConfig & store, ReadDerivation & readDerivation, const FullInputs & inputs, std::string_view drvName);
 
 /**
  * Compute the fully masked derivation, the preimage of a
