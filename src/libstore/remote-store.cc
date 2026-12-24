@@ -900,11 +900,25 @@ void RemoteStore::addTempRoots(const StorePathSet & paths, bool skipIfSlow)
         if (skipIfSlow)
             return;
         /* Fallback for daemons that don't support the batched
-           operation. Note that this is very slow for large sets of
-           paths on high-latency links, due to a network round-trip per
-           path. */
-        for (auto & path : todo)
-            conn->addTempRoot(*this, &conn.daemonException, path);
+           operation: don't wait for each reply before sending the next
+           request. The requests in flight must fit into the buffers of
+           the connection, since the daemon stops reading them while it
+           cannot send its replies. */
+        constexpr size_t maxInFlight = 128;
+        for (auto i = todo.begin(); i != todo.end();) {
+            size_t inFlight = 0;
+            for (; i != todo.end() && inFlight < maxInFlight; ++i, ++inFlight) {
+                conn->startOp(WorkerProto::Op::AddTempRoot);
+                conn->to << printStorePath(*i);
+            }
+            for (; inFlight; --inFlight) {
+                /* Not `conn.processStderr()`: after an error the
+                   connection is unusable because of the other replies. */
+                if (auto ex = conn->processStderrReturn())
+                    std::rethrow_exception(ex);
+                readInt(conn->from);
+            }
+        }
     }
 
     for (auto & path : todo)
