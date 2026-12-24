@@ -2372,11 +2372,18 @@ void ExprCall::eval(EvalState & state, Env & env, Value & v)
     // 4: about 60
     // 5: under 10
     // This excluded attrset lambdas (`{...}:`). Contributions of mixed lambdas appears insignificant at ~150 total.
-    SmallValueVector<4> vArgs(args->size());
-    for (size_t i = 0; i < args->size(); ++i)
-        vArgs[i] = delay(state, env, *(*args)[i]);
-
-    state.callFunction(vFun, vArgs, v, pos);
+    auto call = [&](std::span<Value *> vArgs) {
+        for (size_t i = 0; i < vArgs.size(); ++i)
+            vArgs[i] = delay(state, env, *(*args)[i]);
+        state.callFunction(vFun, vArgs, v, pos);
+    };
+    if (args->size() <= 4) {
+        Value * vArgs[4];
+        call({vArgs, args->size()});
+    } else {
+        std::vector<Value *, traceable_allocator<Value *>> vArgs(args->size());
+        call(vArgs);
+    }
 }
 
 // Lifted out of callFunction() because it creates a temporary that
