@@ -5,12 +5,11 @@
 #include "nix/expr/symbol-table.hh"
 
 #include <boost/container/static_vector.hpp>
-#include <boost/iterator/function_output_iterator.hpp>
 
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <ranges>
-#include <optional>
 
 namespace nix {
 
@@ -61,7 +60,8 @@ static_assert(
  * that saves on copies and allocations. Each lookup (@see Bindings::get) traverses
  * this linked list until a matching attribute is found (thus overlays earlier in
  * the list take precedence). For iteration over the whole Bindings, an on-the-fly
- * k-way merge is performed by Bindings::iterator class.
+ * k-way merge is performed by Bindings::iterator class. Layers are created by
+ * EvalMemory::updateBindings().
  */
 class Bindings
 {
@@ -131,6 +131,14 @@ public:
         return size() == 0;
     }
 
+    /**
+     * Iterates over the attributes of all layers in order of their names, skipping those that are overridden by a
+     * layer further up.
+     *
+     * Since layers are of very different sizes (see `EvalMemory::updateBindings()`), many consecutive attributes come
+     * from the same layer. The iterator knows up to which name that is the case, so that it usually only has to
+     * increment a pointer, as for a set without layers.
+     */
     class iterator
     {
     public:
@@ -141,160 +149,83 @@ public:
         using iterator_category = std::forward_iterator_tag;
 
         friend class Bindings;
+        friend class EvalMemory;
 
     private:
-        struct BindingsCursor
+        struct LayerCursor
         {
-            /**
-             * Attr that the cursor currently points to.
-             */
             pointer current;
-
-            /**
-             * One past the end pointer to the contiguous buffer of Attrs.
-             */
             pointer end;
 
             /**
-             * Priority of the value. Lesser values have more priority (i.e. they override
-             * attributes that appear later in the linked list of Bindings).
+             * The next name, or if there are none left one that is greater than all others.
              */
-            uint32_t priority;
-
-            pointer operator->() const noexcept
+            uint32_t name() const noexcept
             {
-                return current;
+                return current == end ? noName : current->name.getId();
             }
-
-            reference get() const noexcept
-            {
-                return *current;
-            }
-
-            bool empty() const noexcept
-            {
-                return current == end;
-            }
-
-            void increment() noexcept
-            {
-                ++current;
-            }
-
-            void consume(Symbol name) noexcept
-            {
-                while (!empty() && current->name <= name)
-                    ++current;
-            }
-
-            GENERATE_CMP(BindingsCursor, me->current->name, me->priority)
         };
 
-        using QueueStorageType = boost::container::static_vector<BindingsCursor, maxLayers>;
+        static constexpr uint32_t noName = std::numeric_limits<uint32_t>::max();
 
         /**
-         * Comparator implementing the override priority / name ordering
-         * for BindingsCursor.
-         */
-        static constexpr auto comp = std::greater<BindingsCursor>();
-
-        /**
-         * A priority queue used to implement an on-the-fly k-way merge.
-         */
-        QueueStorageType cursorHeap;
-
-        /**
-         * The attribute the iterator currently points to.
+         * The attribute the iterator currently points to, or nullptr at the end.
          */
         pointer current = nullptr;
 
         /**
-         * Whether iterating over a single attribute and not a merge chain.
+         * The end of the layer that `current` belongs to.
          */
-        bool doMerge = true;
+        pointer end = nullptr;
 
-        void push(BindingsCursor cursor) noexcept
+        /**
+         * The smallest name among the remaining attributes of all other layers.
+         */
+        uint32_t limit = noName;
+
+        /**
+         * Which of `layers` the attribute belongs to.
+         */
+        uint32_t active = 0;
+
+        /**
+         * What remains of each layer, topmost first. Empty if there is only one layer. The cursor of the active layer
+         * is out of date.
+         */
+        boost::container::static_vector<LayerCursor, maxLayers> layers;
+
+        void nextLayer() noexcept
         {
-            cursorHeap.push_back(cursor);
-            std::ranges::make_heap(cursorHeap, comp);
-        }
-
-        [[nodiscard]] BindingsCursor pop() noexcept
-        {
-            std::ranges::pop_heap(cursorHeap, comp);
-            auto cursor = cursorHeap.back();
-            cursorHeap.pop_back();
-            return cursor;
-        }
-
-        iterator & finished() noexcept
-        {
-            current = nullptr;
-            return *this;
-        }
-
-        void next(BindingsCursor cursor) noexcept
-        {
-            current = &cursor.get();
-            cursor.increment();
-
-            if (!cursor.empty())
-                push(cursor);
-        }
-
-        std::optional<BindingsCursor> consumeAllUntilCurrentName() noexcept
-        {
-            auto cursor = pop();
-            Symbol lastHandledName = current->name;
-
-            while (cursor->name <= lastHandledName) {
-                cursor.consume(lastHandledName);
-                if (!cursor.empty())
-                    push(cursor);
-
-                if (cursorHeap.empty())
-                    return std::nullopt;
-
-                cursor = pop();
+            if (layers.empty()) {
+                current = nullptr;
+                return;
             }
-
-            return cursor;
+            layers.data()[active].current = current;
+            selectLayer();
         }
 
-        explicit iterator(const Bindings & attrs) noexcept
-            : doMerge(attrs.baseLayer)
+        /**
+         * Point to the attribute with the smallest name among all layers. If there are several, that is the one in
+         * the topmost layer, and the others are skipped.
+         */
+        void selectLayer() noexcept;
+
+        /**
+         * Iterate over the topmost `nrLayers` layers of `attrs`.
+         */
+        explicit iterator(const Bindings & attrs, uint32_t nrLayers) noexcept
         {
-            auto pushBindings = [this, priority = unsigned{0}](const Bindings & layer) mutable {
-                auto first = layer.attrs;
-                push(
-                    BindingsCursor{
-                        .current = first,
-                        .end = first + layer.numAttrs,
-                        .priority = priority++,
-                    });
-            };
-
-            if (!doMerge) {
-                if (attrs.empty())
-                    return;
-
-                current = attrs.attrs;
-                pushBindings(attrs);
-
+            if (nrLayers == 1) {
+                if (attrs.numAttrs) {
+                    current = attrs.attrs;
+                    end = current + attrs.numAttrs;
+                }
                 return;
             }
 
-            const Bindings * layer = &attrs;
-            while (layer) {
-                if (layer->numAttrs != 0)
-                    pushBindings(*layer);
-                layer = layer->baseLayer;
-            }
-
-            if (cursorHeap.empty())
-                return;
-
-            next(pop());
+            for (auto layer = &attrs; nrLayers; layer = layer->baseLayer, --nrLayers)
+                layers.push_back({layer->attrs, layer->attrs + layer->numAttrs});
+            selectLayer();
         }
 
     public:
@@ -312,21 +243,9 @@ public:
 
         iterator & operator++() noexcept
         {
-            if (!doMerge) {
-                ++current;
-                if (current == cursorHeap.front().end)
-                    return finished();
-                return *this;
-            }
-
-            if (cursorHeap.empty())
-                return finished();
-
-            auto cursor = consumeAllUntilCurrentName();
-            if (!cursor)
-                return finished();
-
-            next(*cursor);
+            ++current;
+            if (current == end || current->name.getId() >= limit)
+                nextLayer();
             return *this;
         }
 
@@ -356,22 +275,21 @@ public:
      */
     const Attr * get(Symbol name) const noexcept
     {
-        auto getInChunk = [key = Attr{name, nullptr}](const Bindings & chunk) -> const Attr * {
-            auto first = chunk.attrs;
-            auto last = first + chunk.numAttrs;
-            const Attr * i = std::lower_bound(first, last, key);
-            if (i != last && i->name == key.name)
-                return i;
-            return nullptr;
-        };
-
-        const Bindings * currentChunk = this;
-        while (currentChunk) {
-            const Attr * maybeAttr = getInChunk(*currentChunk);
-            if (maybeAttr)
-                return maybeAttr;
-            currentChunk = currentChunk->baseLayer;
-        }
+        const Bindings * layer = this;
+        do {
+            if (size_type n = layer->numAttrs) {
+                /* A binary search without branches, since they would be unpredictable. */
+                const Attr * first = layer->attrs;
+                while (n > 1) {
+                    size_type half = n / 2;
+                    first += first[half - 1].name < name ? half : 0;
+                    n -= half;
+                }
+                if (first->name == name)
+                    return first;
+            }
+            layer = layer->baseLayer;
+        } while (layer);
 
         return nullptr;
     }
@@ -394,7 +312,7 @@ public:
 
     const_iterator begin() const
     {
-        return const_iterator(*this);
+        return const_iterator(*this, numLayers);
     }
 
     const_iterator end() const
@@ -465,55 +383,6 @@ private:
     {
     }
 
-    bool hasBaseLayer() const noexcept
-    {
-        return bindings->baseLayer;
-    }
-
-    /**
-     * If the bindings gets "layered" on top of another we need to recalculate
-     * the number of unique attributes in the chain.
-     *
-     * This is done by either iterating over the base "layer" and the newly added
-     * attributes and counting duplicates. If the base "layer" is big this approach
-     * is inefficient and we fall back to doing per-element binary search in the base
-     * "layer".
-     */
-    void finishSizeIfNecessary()
-    {
-        if (!hasBaseLayer())
-            return;
-
-        auto & base = *bindings->baseLayer;
-        auto attrs = std::span(bindings->attrs, bindings->numAttrs);
-
-        Bindings::size_type duplicates = 0;
-
-        /* If the base bindings is smaller than the newly added attributes
-           iterate using std::set_intersection to run in O(|base| + |attrs|) =
-           O(|attrs|). Otherwise use an O(|attrs| * log(|base|)) per-attr binary
-           search to check for duplicates. Note that if we are in this code path then
-           |attrs| <= bindingsUpdateLayerRhsSizeThreshold, which 16 by default. We are
-           optimizing for the case when a small attribute set gets "layered" on top of
-           a much larger one. When attrsets are already small it's fine to do a linear
-           scan, but we should avoid expensive iterations over large "base" attrsets. */
-        if (attrs.size() > base.size()) {
-            std::set_intersection(
-                base.begin(),
-                base.end(),
-                attrs.begin(),
-                attrs.end(),
-                boost::make_function_output_iterator([&]([[maybe_unused]] auto && _) { ++duplicates; }));
-        } else {
-            for (const auto & attr : attrs) {
-                if (base.get(attr.name))
-                    ++duplicates;
-            }
-        }
-
-        bindings->numAttrsInChain = base.numAttrsInChain + attrs.size() - duplicates;
-    }
-
 public:
     std::reference_wrapper<EvalMemory> mem;
     std::reference_wrapper<SymbolTable> symbols;
@@ -532,22 +401,6 @@ public:
     {
         assert(bindings->numAttrs < capacity_);
         bindings->push_back(attr);
-    }
-
-    /**
-     * "Layer" the newly constructured Bindings on top of another attribute set.
-     *
-     * This effectively performs an attribute set merge, while giving preference
-     * to attributes from the newly constructed Bindings in case of duplicate attribute
-     * names.
-     *
-     * This operation amortizes the need to copy over all attributes and allows
-     * for efficient implementation of attribute set merges (ExprOpUpdate::eval).
-     */
-    void layerOnTopOf(const Bindings & base) noexcept
-    {
-        bindings->baseLayer = &base;
-        bindings->numLayers = base.numLayers + 1;
     }
 
     /**
@@ -588,13 +441,11 @@ public:
     const Bindings * finish()
     {
         bindings->sort();
-        finishSizeIfNecessary();
         return bindings;
     }
 
     const Bindings * alreadySorted()
     {
-        finishSizeIfNecessary();
         return bindings;
     }
 

@@ -53,6 +53,7 @@ config_priv_h = configure_file(
 subdir('nix-meson-build-support/common')
 
 sources = files(
+  'attr-set.cc',
   'coroutine-gc.cc',
   'derived-path.cc',
   'error_traces.cc',

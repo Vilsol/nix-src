@@ -419,6 +419,18 @@ public:
 
     Bindings * allocBindings(size_t capacity);
 
+    /**
+     * Return the set `lower // upper`, neither of which may be empty.
+     *
+     * This does not copy all attributes. Instead, the result refers to layers of `lower` (see `Bindings`), with
+     * `upper` merged into the topmost of them so that the sizes of the layers grow geometrically from top to bottom:
+     * copying an attribute at least doubles the size of its layer, and there are few layers to search.
+     *
+     * @param layerThreshold Layers of at most this many attributes don't need to follow that rule. If this is 0, the
+     * result has only one layer.
+     */
+    const Bindings * updateBindings(const Bindings & lower, const Bindings & upper, size_t layerThreshold);
+
     BindingsBuilder buildBindings(SymbolTable & symbols, size_t capacity)
     {
         return BindingsBuilder(*this, symbols, allocBindings(capacity), capacity);

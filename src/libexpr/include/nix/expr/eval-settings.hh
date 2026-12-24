@@ -484,9 +484,11 @@ public:
         sizeof(void *) == 4 ? 8192 : 16,
         "eval-attrset-update-layer-rhs-threshold",
         R"(
-          Tunes the maximum size of an attribute set that, when used
-          as a right operand in an [attribute set update expression](@docroot@/language/operators.md#update),
-          uses a more space-efficient linked-list representation of attribute sets.
+          Tunes the space-efficient representation of the results of
+          [attribute set update expressions](@docroot@/language/operators.md#update)
+          as a linked list of layers. The right operand becomes a new layer on top of those of the
+          left operand. If it has more attributes than this value, the layers below that don't have
+          at least twice as many attributes as the new layer are merged into it.
 
           Setting this to larger values generally leads to less memory allocations,
           but may lead to worse evaluation performance.
