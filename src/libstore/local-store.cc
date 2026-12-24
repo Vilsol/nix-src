@@ -791,7 +791,25 @@ void LocalStore::cacheDrvOutputMapping(
     });
 }
 
-uint64_t LocalStore::addValidPath(State & state, const ValidPathInfo & info)
+LocalStore::DrvOutputPaths LocalStore::readDrvOutputPaths(const StorePath & drvPath)
+{
+    auto drv = readInvalidDerivation(drvPath);
+
+    /* Verify that the output paths in the derivation are correct
+       (i.e., follow the scheme for computing output paths from
+       derivations). */
+    checkInvariants(drv, *this, drvPath);
+
+    DrvOutputPaths res;
+    for (auto & i : outputsAndOptPaths(drv, *this))
+        /* Floating CA derivations have indeterminate output paths until
+           they are built, so don't register anything in that case */
+        if (i.second.second)
+            res.emplace_back(i.first, *i.second.second);
+    return res;
+}
+
+uint64_t LocalStore::addValidPath(State & state, const ValidPathInfo & info, const DrvOutputPaths * drvOutputPaths)
 {
     if (info.ca.has_value() && !info.isContentAddressed(*this))
         throw Error(
@@ -827,21 +845,17 @@ uint64_t LocalStore::addValidPath(State & state, const ValidPathInfo & info)
        efficiently query whether a path is an output of some
        derivation. */
     if (info.path.isDerivation()) {
-        auto parsedDrv = readInvalidDerivation(info.path);
-
-        /* Verify that the output paths in the derivation are correct
-           (i.e., follow the scheme for computing output paths from
-           derivations).  Note that if this throws an error, then the
-           DB transaction is rolled back, so the path validity
-           registration above is undone. */
-        checkInvariants(parsedDrv, *this, info.path);
-
-        for (auto & i : outputsAndOptPaths(parsedDrv, *this)) {
-            /* Floating CA derivations have indeterminate output paths until
-               they are built, so don't register anything in that case */
-            if (i.second.second)
-                cacheDrvOutputMapping(state, id, i.first, *i.second.second);
+        /* Note that if this throws an error, then the DB transaction is
+           rolled back, so the path validity registration above is
+           undone. */
+        DrvOutputPaths read;
+        if (!drvOutputPaths) {
+            read = readDrvOutputPaths(info.path);
+            drvOutputPaths = &read;
         }
+
+        for (auto & [outputName, path] : *drvOutputPaths)
+            cacheDrvOutputMapping(state, id, outputName, path);
     }
 
     return id;
@@ -1076,6 +1090,18 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
         sync();
 #endif
 
+    /* Read derivations before locking the database, since that takes
+       much longer than registering them. */
+    std::unordered_map<StorePath, DrvOutputPaths> drvOutputPaths;
+    for (auto & [path, _] : infos)
+        if (path.isDerivation())
+            try {
+                drvOutputPaths.emplace(path, readDrvOutputPaths(path));
+            } catch (Error &) {
+                /* Only matters if the path is not valid yet, then
+                   addValidPath() throws it. */
+            }
+
     return retrySQLite<void>([&]() {
         auto state(_state->lock());
 
@@ -1085,7 +1111,7 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
 
         for (auto & [_, i] : infos) {
             assert(i.narHash.algo == HashAlgorithm::SHA256);
-            ids.insert_or_assign(i.path, addValidPath(*state, i));
+            ids.insert_or_assign(i.path, addValidPath(*state, i, get(drvOutputPaths, i.path)));
             paths.insert(i.path);
         }
 

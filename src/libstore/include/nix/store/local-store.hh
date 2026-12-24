@@ -555,7 +555,18 @@ private:
 
     uint64_t queryValidPathId(State & state, const StorePath & path);
 
-    uint64_t addValidPath(State & state, const ValidPathInfo & info);
+    /**
+     * The outputs of a derivation whose paths are known.
+     */
+    using DrvOutputPaths = std::vector<std::pair<std::string, StorePath>>;
+
+    /**
+     * Read a derivation that may not be valid yet, and verify that it
+     * has the right output paths.
+     */
+    DrvOutputPaths readDrvOutputPaths(const StorePath & drvPath);
+
+    uint64_t addValidPath(State & state, const ValidPathInfo & info, const DrvOutputPaths * drvOutputPaths);
 
     void invalidatePath(State & state, const StorePath & path);
 
