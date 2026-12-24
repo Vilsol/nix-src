@@ -33,6 +33,32 @@ const Bindings * EvalMemory::updateBindings(const Bindings & lower, const Bindin
     /* Layers are merged anyway if the result isn't larger than this, since each layer has to be searched. */
     constexpr size_t mergeThreshold = 3;
 
+    /* Allocate a layer with exactly the right size. `attrs` comes from `lower` and `upper`, which have to stay on the
+       stack until its values are copied, since the garbage collector doesn't scan the buffer it is in. */
+    auto makeLayer = [&](std::span<const Attr> attrs, const Bindings * base, size_t size) {
+        auto result = allocBindings(attrs.size());
+        std::copy(attrs.begin(), attrs.end(), result->attrs);
+        asm volatile("" : : "X"(&lower), "X"(&upper));
+        result->numAttrs = attrs.size();
+        result->numAttrsInChain = size;
+        result->baseLayer = base;
+        result->numLayers = base ? base->numLayers + 1 : 1;
+        nrOpUpdateValuesCopied += attrs.size();
+        return result;
+    };
+
+    boost::container::small_vector<Attr, 64> merged;
+
+    if (layerThreshold && upper.size() > layerThreshold && lower.size() * ratio <= upper.size()
+        && !upper.isLayerListFull()) {
+        /* Instead of copying `upper`, put the few attributes of `lower` that it doesn't override on top of it. */
+        merged.reserve(lower.size());
+        for (auto & attr : lower)
+            if (!upper.get(attr.name))
+                merged.push_back(attr);
+        return merged.empty() ? &upper : makeLayer(merged, &upper, upper.size() + merged.size());
+    }
+
     /* Decide how many of the topmost layers of `lower` are merged with `upper` into a new layer. The others are
        shared with `lower`. */
     size_t capacity = upper.size();
@@ -46,9 +72,6 @@ const Bindings * EvalMemory::updateBindings(const Bindings & lower, const Bindin
         ++nrMerged;
     }
 
-    /* Merge into a temporary buffer, so that we can allocate a layer of exactly the right size. The garbage
-       collector doesn't scan it, so `lower` and `upper` have to stay on the stack until the values are copied. */
-    boost::container::small_vector<Attr, 64> merged;
     merged.reserve(capacity);
 
     auto i = nrMerged ? Bindings::iterator(lower, nrMerged) : lower.end();
@@ -79,15 +102,7 @@ const Bindings * EvalMemory::updateBindings(const Bindings & lower, const Bindin
     if (!base && !nrLower && upper.size() > layerThreshold)
         return &upper;
 
-    auto result = allocBindings(merged.size());
-    std::copy(merged.begin(), merged.end(), result->attrs);
-    asm volatile("" : : "X"(&lower), "X"(&upper));
-    result->numAttrs = merged.size();
-    result->numAttrsInChain = lower.size() + nrNew;
-    result->baseLayer = base;
-    result->numLayers = base ? base->numLayers + 1 : 1;
-    nrOpUpdateValuesCopied += merged.size();
-    return result;
+    return makeLayer(merged, base, lower.size() + nrNew);
 }
 
 void Bindings::iterator::selectLayer() noexcept
