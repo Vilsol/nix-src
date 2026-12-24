@@ -102,6 +102,7 @@ headers = [ config_pub_h ] + files(
   'store-open.hh',
   'store-reference.hh',
   'store-registration.hh',
+  'substituter-query.hh',
   'submit-store.hh',
   'substituter.hh',
   'uds-remote-store.hh',

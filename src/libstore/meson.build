@@ -363,6 +363,7 @@ sources = files(
   'store-dir-config.cc',
   'store-reference.cc',
   'store-registration.cc',
+  'substituter-query.cc',
   'submit-store.cc',
   'substituter.cc',
   'uds-remote-store.cc',

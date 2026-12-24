@@ -2,6 +2,7 @@
 
 #include "nix/store/build/worker.hh"
 #include "nix/store/build/substitution-goal.hh"
+#include "nix/store/substituter-query.hh"
 #include "nix/store/nar-info.hh"
 #include "nix/store/worker-settings.hh"
 #include "nix/util/signals.hh"
@@ -79,12 +80,32 @@ Goal::Co<PathSubstitutionGoal::Result> PathSubstitutionGoal::substitute()
         "",
         worker.actSubstitutions.id);
 
-    auto subs = worker.getSubstituters();
+    SubstituterQuery subs;
+    /* An error is only fatal if no other substituter comes after it. */
+    bool lastIgnored = false;
+    for (const auto & sub : worker.getSubstituters()) {
+        /* The path the substituter refers to the path as. This will be
+         * different when the stores have different names. */
+        auto subPath = storePath;
+
+        if (ca) {
+            subPath = sub->makeFixedOutputPathFromCA(
+                std::string{storePath.name()}, ContentAddressWithReferences::withoutRefs(*ca));
+            if (sub->storeDir == worker.store.storeDir)
+                assert(subPath == storePath);
+        } else if (sub->storeDir != worker.store.storeDir) {
+            lastIgnored = true;
+            continue;
+        }
+
+        lastIgnored = false;
+        subs.add(sub, subPath);
+    }
 
     bool substituterFailed = false;
     std::optional<Error> lastStoresException = std::nullopt;
 
-    for (const auto & sub : subs) {
+    while (!subs.empty()) {
         trace("trying next substituter");
         if (lastStoresException.has_value()) {
             logError(lastStoresException->info());
@@ -93,30 +114,18 @@ Goal::Co<PathSubstitutionGoal::Result> PathSubstitutionGoal::substitute()
 
         cleanup();
 
-        /* The path the substituter refers to the path as. This will be
-         * different when the stores have different names. */
-        std::optional<StorePath> subPath;
+        auto [sub, subPath] = subs.front();
 
         /* Path info returned by the substituter's query info operation. */
         std::shared_ptr<const ValidPathInfo> info;
 
-        if (ca) {
-            subPath = sub->makeFixedOutputPathFromCA(
-                std::string{storePath.name()}, ContentAddressWithReferences::withoutRefs(*ca));
-            if (sub->storeDir == worker.store.storeDir)
-                assert(subPath == storePath);
-        } else if (sub->storeDir != worker.store.storeDir) {
-            continue;
-        }
-
         try {
-            info = co_await AsyncCallback<ref<const ValidPathInfo>>(
-                [&act, sub, path = subPath.value_or(storePath)](auto cb) {
-                    /* Note: narrowly scoped so that the `PushActivity`
-                       does not extend across a suspension point. */
-                    PushActivity pact(act.id);
-                    sub->queryPathInfo(path, std::move(cb));
-                });
+            info = co_await AsyncCallback<ref<const ValidPathInfo>>([&act, &subs](auto cb) {
+                /* Note: narrowly scoped so that the `PushActivity`
+                   does not extend across a suspension point. */
+                PushActivity pact(act.id);
+                subs.next(std::move(cb));
+            });
         } catch (InvalidPath &) {
             continue;
         } catch (Error & e) {
@@ -187,7 +196,7 @@ Goal::Co<PathSubstitutionGoal::Result> PathSubstitutionGoal::substitute()
                 act.id);
         }
 
-        auto [res, provenance] = co_await tryToRun(subPath ? *subPath : storePath, sub, info, act.id);
+        auto [res, provenance] = co_await tryToRun(subPath, sub, info, act.id);
         if (res == SubstitutionResult::Ok)
             co_return reportResult(
                 Result{
@@ -213,7 +222,7 @@ Goal::Co<PathSubstitutionGoal::Result> PathSubstitutionGoal::substitute()
         worker.updateProgress();
     }
     if (lastStoresException.has_value()) {
-        if (!worker.settings.tryFallback) {
+        if (!worker.settings.tryFallback && !lastIgnored) {
             throw std::move(*lastStoresException);
         } else
             logError(lastStoresException->info());

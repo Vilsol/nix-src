@@ -179,6 +179,7 @@ suites = [
       'secure-drv-outputs.sh',
       'selfref-gc.sh',
       'sentry.sh',
+      'several-caches.sh',
       'shell.sh',
       'short-path-literals.sh',
       'signing.sh',

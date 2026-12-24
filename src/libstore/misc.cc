@@ -5,6 +5,7 @@
 #include "nix/store/derivation-options.hh"
 #include "nix/store/globals.hh"
 #include "nix/store/store-open.hh"
+#include "nix/store/substituter-query.hh"
 #include "nix/store/nar-info.hh"
 #include "nix/store/realisation.hh"
 #include "nix/util/topo-sort.hh"
@@ -151,13 +152,10 @@ querySubstitutablePathInfosAsync(Store & store, const StorePathCAMap & paths, Su
         co_return;
 
     co_await forEachAsync(paths, [&store, &infos](auto path) -> asio::awaitable<void> {
-        std::optional<Error> lastStoresException = std::nullopt;
+        SubstituterQuery query;
+        /* An error is only fatal if no other substituter comes after it. */
+        bool lastIgnored = false;
         for (auto & sub : getDefaultSubstituters()) {
-            if (lastStoresException.has_value()) {
-                logError(lastStoresException->info());
-                lastStoresException.reset();
-            }
-
             auto subPath(path.first);
 
             // Recompute store path so that we can use a different store root.
@@ -172,8 +170,23 @@ querySubstitutablePathInfosAsync(Store & store, const StorePathCAMap & paths, Su
                         store.printStorePath(path.first),
                         sub->printStorePath(subPath),
                         sub->config.getHumanReadableURI());
-            } else if (sub->storeDir != store.storeDir)
+            } else if (sub->storeDir != store.storeDir) {
+                lastIgnored = true;
                 continue;
+            }
+
+            lastIgnored = false;
+            query.add(sub, subPath);
+        }
+
+        std::optional<Error> lastStoresException = std::nullopt;
+        while (!query.empty()) {
+            if (lastStoresException.has_value()) {
+                logError(lastStoresException->info());
+                lastStoresException.reset();
+            }
+
+            auto [sub, subPath] = query.front();
 
             debug(
                 "checking substituter '%s' for path '%s'",
@@ -181,9 +194,7 @@ querySubstitutablePathInfosAsync(Store & store, const StorePathCAMap & paths, Su
                 sub->printStorePath(subPath));
             try {
                 auto info = co_await callbackToAwaitable<ref<const ValidPathInfo>>(
-                    [subPath, &sub](Callback<ref<const ValidPathInfo>> cb) {
-                        sub->queryPathInfo(subPath, std::move(cb));
-                    });
+                    [&query](Callback<ref<const ValidPathInfo>> cb) { query.next(std::move(cb)); });
 
                 if (sub->storeDir != store.storeDir && !(info->isContentAddressed(*sub) && info->references.empty()))
                     continue;
@@ -205,7 +216,7 @@ querySubstitutablePathInfosAsync(Store & store, const StorePathCAMap & paths, Su
             }
         }
         if (lastStoresException.has_value()) {
-            if (!settings.getWorkerSettings().tryFallback) {
+            if (!settings.getWorkerSettings().tryFallback && !lastIgnored) {
                 throw std::move(*lastStoresException);
             } else
                 logError(lastStoresException->info());
