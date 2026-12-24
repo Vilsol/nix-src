@@ -3895,21 +3895,29 @@ static RegisterPrimOp primop_functionArgs({
     .impl = prim_functionArgs,
 });
 
+/**
+ * Store in `v` the set `attrs` with every attribute value replaced by the delayed application of `fun` to the name and
+ * the value.
+ */
+static void mapAttrs(EvalState & state, Value & fun, const Bindings & attrs, Value & v)
+{
+    using AttrApp = Value::AttrApp;
+
+    auto shared = new (state.mem.allocBytes(sizeof(AttrApp::Shared))) AttrApp::Shared{.fun = &fun, .attrs = &attrs};
+
+    auto result = state.buildBindings(attrs.size());
+    for (auto & i : attrs)
+        result.alloc(i.name, AttrApp{.shared = shared, .attr = &i});
+
+    v.mkAttrs(result.alreadySorted());
+}
+
 /*  */
 static void prim_mapAttrs(EvalState & state, CallSite callSite, Value * const * args, Value & v)
 {
     state.forceAttrs(*args[1], noPos, "while evaluating the second argument passed to builtins.mapAttrs");
 
-    auto attrs = state.buildBindings(args[1]->attrs()->size());
-
-    for (auto & i : *args[1]->attrs())
-        attrs.alloc(
-            i.name,
-            Value::App{
-                .left = state.allocValue(Value::App{.left = args[0], .right = Value::toPtr(state.symbols[i.name])}),
-                .right = i.value});
-
-    v.mkAttrs(attrs.alreadySorted());
+    mapAttrs(state, *args[0], *args[1]->attrs(), v);
 }
 
 static RegisterPrimOp primop_mapAttrs({
@@ -4054,19 +4062,11 @@ static void prim_zipAttrsWith(EvalState & state, CallSite callSite, Value * cons
         for (auto & attr : *vElem->attrs())
             attrsSeen.push_back({attr.name, attr.value});
 
-    auto attrs = state.buildBindings(sortByName(attrsSeen));
+    auto zipped = state.buildBindings(sortByName(attrsSeen));
 
-    forEachByName(state, attrsSeen, [&](Symbol sym, ListBuilder & list) {
-        auto name = Value::toPtr(state.symbols[sym]);
-        attrs.insert(
-            sym,
-            state.allocValue(
-                Value::App{
-                    .left = state.allocValue(Value::App{.left = args[0], .right = name}),
-                    .right = state.allocValue(list)}));
-    });
+    forEachByName(state, attrsSeen, [&](Symbol sym, ListBuilder & list) { zipped.alloc(sym, list); });
 
-    v.mkAttrs(attrs.alreadySorted());
+    mapAttrs(state, *args[0], *zipped.alreadySorted(), v);
 }
 
 static RegisterPrimOp primop_zipAttrsWith({

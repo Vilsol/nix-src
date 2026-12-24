@@ -68,6 +68,7 @@ typedef enum {
     /* Thunks. */
     tThunk = PrimaryDiscriminator::pdThunk | (0 << discriminatorBits),
     tApp = PrimaryDiscriminator::pdThunk | (1 << discriminatorBits),
+    tAttrApp = PrimaryDiscriminator::pdThunk | (2 << discriminatorBits),
 
     tPending = PrimaryDiscriminator::pdPending,
     tAwaited = PrimaryDiscriminator::pdAwaited,
@@ -94,7 +95,7 @@ typedef enum {
  */
 inline bool isFinished(InternalType t)
 {
-    return t != tUninitialized && t != tThunk && t != tApp && t != tPending && t != tAwaited;
+    return t != tUninitialized && t != tThunk && t != tApp && t != tAttrApp && t != tPending && t != tAwaited;
 }
 
 /**
@@ -118,6 +119,7 @@ typedef enum {
 } ValueType;
 
 class Bindings;
+struct Attr;
 struct Env;
 struct Expr;
 struct ExprLambda;
@@ -438,6 +440,27 @@ struct ValueBase
     };
 
     /**
+     * A delayed application of a function to the name and the value
+     * of an attribute (e.g. by `builtins.mapAttrs`).
+     */
+    struct AttrApp
+    {
+        /**
+         * What the applications to all attributes of a set have in
+         * common. Since the garbage collector doesn't recognize
+         * pointers to an attribute, this keeps them alive.
+         */
+        struct Shared
+        {
+            Value * fun;
+            const Bindings * attrs;
+        };
+
+        Shared * shared;
+        const Attr * attr;
+    };
+
+    /**
      * Like App, but must be a distinct type in order to
      * resolve overloads to `tPrimOpApp` instead of `tApp`.
      * This type helps with the efficient implementation of arity>=2 primop calls.
@@ -487,6 +510,7 @@ struct PayloadTypeToInternalType
     MACRO(ValueBase::SmallList, smallList, tListSmall)   \
     MACRO(ValueBase::Thunk, thunk, tThunk)               \
     MACRO(ValueBase::App, app, tApp)                     \
+    MACRO(ValueBase::AttrApp, attrApp, tAttrApp)         \
     MACRO(ValueBase::Lambda, lambda, tLambda)            \
     MACRO(PrimOp *, primOp, tPrimOp)                     \
     MACRO(ValueBase::PrimOpApp, primOpApp, tPrimOpApp)   \
@@ -897,7 +921,7 @@ private:
     template<InternalType type, typename T, typename U>
     static Words encodeThunk(T * firstPtrField, U * secondPtrField) noexcept
     {
-        static_assert(type >= tThunk && type <= tApp);
+        static_assert(type >= tThunk && type <= tAttrApp);
         auto firstFieldPayload = std::bit_cast<PackedPointer>(firstPtrField);
         assertAligned(firstFieldPayload);
         auto secondFieldPayload = std::bit_cast<PackedPointer>(secondPtrField);
@@ -959,6 +983,7 @@ protected:
     NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS(PrimOpApp, encodePairOfPointers, .left, .right)
     NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS(Lambda, encodePairOfPointers, .env, .fun)
     NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS(App, encodeThunk, .left, .right)
+    NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS(AttrApp, encodeThunk, .shared, .attr)
     NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS(Thunk, encodeThunk, .env, .expr)
 
 #undef NIX_VALUE_STORAGE_DEF_PAIR_OF_PTRS
@@ -1615,6 +1640,7 @@ public:
             t[tLambda] = nFunction;
             t[tPrimOpApp] = nFunction;
             t[tApp] = nThunk;
+            t[tAttrApp] = nThunk;
             t[tThunk] = nThunk;
             t[tListSmall] = nList;
             t[tListN] = nList;
@@ -1648,6 +1674,7 @@ public:
             panic("attempt to use uninitialized Value");
         case tFailed:
         case tApp:
+        case tAttrApp:
         case tThunk:
         case tPending:
         case tAwaited:

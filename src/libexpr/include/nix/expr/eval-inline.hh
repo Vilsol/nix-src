@@ -236,15 +236,28 @@ void ValueStorage<ptrSize, std::enable_if_t<detail::useBitPackedValueStorage<ptr
                 goto done;
             }
 
-            bool isApp = p1_ & discriminatorMask;
-            if (isApp) {
-                auto left = untagPointer<Value *>(p0_);
-                auto right = untagPointer<Value *>(p1_);
-                state.callFunction(*left, *right, (Value &) *this, pos);
-            } else {
+            switch (pd | ((p1_ & discriminatorMask) << discriminatorBits)) {
+            case tThunk: {
                 auto env = untagPointer<Env *>(p0_);
                 auto expr = untagPointer<Expr *>(p1_);
                 expr->eval(state, *env, (Value &) *this);
+                break;
+            }
+            case tApp: {
+                auto left = untagPointer<Value *>(p0_);
+                auto right = untagPointer<Value *>(p1_);
+                state.callFunction(*left, *right, (Value &) *this, pos);
+                break;
+            }
+            case tAttrApp: {
+                auto shared = untagPointer<AttrApp::Shared *>(p0_);
+                auto attr = untagPointer<const Attr *>(p1_);
+                Value * args[] = {Value::toPtr(state.symbols[attr->name]), attr->value};
+                state.callFunction(*shared->fun, args, (Value &) *this, pos);
+                break;
+            }
+            default:
+                unreachable();
             }
         } catch (InfiniteRecursionError & e) {
             /* Note: this is a separate handler (rather than a check

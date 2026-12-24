@@ -244,8 +244,8 @@ bool ValueStorage<sizeof(void *)>::isTrivial() const
             /* The thunk is now pending, awaited or finished. */
             return true;
 
-        bool isApp = p1_ & discriminatorMask;
-        if (isApp)
+        if (p1_ & discriminatorMask)
+            /* This is a function application. */
             return false;
         auto expr = untagPointer<Expr *>(p1_);
         return (dynamic_cast<ExprAttrs *>(expr) && ((ExprAttrs *) expr)->dynamicAttrs->empty())
