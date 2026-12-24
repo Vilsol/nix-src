@@ -2081,36 +2081,36 @@ static void addLambdaCallTrace(EvalState & state, Error & e, ExprLambda & lambda
 }
 
 /**
- * Store in `vRes` the tPrimOpApp chain that applies `vCur` to `args`.
+ * Store in `vRes` the tPrimOpApp chain that applies `fun` to `args`.
  */
 [[gnu::noinline]]
-static void makeAppChain(EvalState & state, Value & vCur, std::span<Value * const> args, Value & vRes)
+static void makeAppChain(EvalState & state, const Value & fun, std::span<Value * const> args, Value & vRes)
 {
-    for (auto arg : args) {
-        auto fun2 = state.allocValue(vCur);
-        vCur.reset();
-        vCur.mkPrimOpApp(fun2, arg);
-    }
-    vRes = vCur;
+    auto left = state.allocValue(fun);
+    for (auto arg : args.first(args.size() - 1))
+        left = state.allocValue(Value::PrimOpApp{.left = left, .right = arg});
+    vRes.mkPrimOpApp(left, args.back());
 }
 
 /**
  * Call a primop whose first `argsDone` arguments are in the tPrimOpApp
- * chain `vCur`, with the remaining `argsLeft` arguments from `args`.
+ * chain `fun`, with the remaining `argsLeft` arguments from `args`.
+ * `vRes` may be the same value as `fun`.
  */
 [[gnu::noinline]]
 static void callPrimOpApp(
     EvalState & state,
-    Value & vCur,
+    const Value & fun,
     const PrimOp & fn,
     size_t argsDone,
     size_t argsLeft,
     std::span<Value * const> args,
+    Value & vRes,
     PosIdx pos)
 {
     Value * vArgs[maxPrimOpArity];
     auto n = argsDone;
-    for (Value * arg = &vCur; arg->isPrimOpApp(); arg = arg->primOpApp().left)
+    for (const Value * arg = &fun; arg->isPrimOpApp(); arg = arg->primOpApp().left)
         vArgs[--n] = arg->primOpApp().right;
 
     for (size_t i = 0; i < argsLeft; ++i)
@@ -2122,8 +2122,8 @@ static void callPrimOpApp(
         // 2. Create a fake env (arg1, arg2, etc.) and a fake expr (arg1: arg2: etc: builtins.name arg1 arg2
         // etc)
         //    so the debugger allows to inspect the wrong parameters passed to the builtin.
-        vCur.reset();
-        fn.impl(state, CallSite{pos}, vArgs, vCur);
+        vRes.reset();
+        fn.impl(state, CallSite{pos}, vArgs, vRes);
     } catch (Error & e) {
         if (fn.addTrace)
             state.addErrorTrace(e, pos, "while calling the '%1%' builtin", fn.name);
@@ -2131,20 +2131,81 @@ static void callPrimOpApp(
     }
 }
 
+/**
+ * Call the function `functor` of the attribute set `fun`. `vRes` may be the same value as `fun`.
+ */
 [[gnu::noinline]]
-static void callFunctor(EvalState & state, Value & vCur, const Attr & functor, Value * arg, PosIdx pos)
+static void
+callFunctor(EvalState & state, const Value & fun, const Attr & functor, Value * arg, Value & vRes, PosIdx pos)
 {
-    /* 'vCur' may be allocated on the stack of the calling function, but
+    /* 'fun' may be allocated on the stack of the calling function, but
        for functors we may keep a reference, so heap-allocate a copy and
        use that instead. */
-    Value * args2[] = {state.allocValue(vCur), arg};
-    vCur.reset();
+    Value * args2[] = {state.allocValue(fun), arg};
+    vRes.reset();
     try {
-        state.callFunction(*functor.value, args2, vCur, functor.pos);
+        state.callFunction(*functor.value, args2, vRes, functor.pos);
     } catch (Error & e) {
         e.addTrace(state.positions[pos], "while calling a functor (an attribute set with a '__functor' attribute)");
         throw;
     }
+}
+
+/**
+ * Create the environment for the body of `lambda`, which is defined in `up`, by matching `arg` against its pattern.
+ */
+[[gnu::always_inline]]
+static inline Env & bindArgument(EvalState & state, ExprLambda & lambda, Env & up, Value & arg, PosIdx pos)
+{
+    auto formals = lambda.getFormals();
+
+    if (!formals) {
+        Env & env(state.mem.allocEnv(1));
+        env.up = &up;
+        env.values[0] = &arg;
+        return env;
+    }
+
+    Env & env(state.mem.allocEnv((lambda.arg ? 1 : 0) + formals->formals.size()));
+    env.up = &up;
+
+    try {
+        state.forceAttrs(arg, lambda.pos, "while evaluating the value passed for the lambda argument");
+    } catch (Error & e) {
+        addCallSiteTrace(state, e, pos);
+        throw;
+    }
+
+    Displacement displ = 0;
+
+    if (lambda.arg)
+        env.values[displ++] = &arg;
+
+    /* For each formal argument, get the actual argument.  If
+       there is no matching actual argument but the formal
+       argument has a default, use the default. */
+    auto & attrs = *arg.attrs();
+    Bindings::OrderedLookup lookup(attrs, formals->formals.size());
+    size_t attrsUsed = 0;
+    for (auto & i : formals->formals) {
+        if (auto j = lookup.get(i.name)) {
+            attrsUsed++;
+            env.values[displ++] = j->value;
+        } else {
+            if (!i.def)
+                throwMissingArgument(state, lambda, up, i.name, pos);
+            env.values[displ++] = delay(state, env, *i.def);
+        }
+    }
+
+    /* Check that each actual argument is listed as a formal
+       argument (unless the attribute match specifies a `...'). */
+    if (!formals->ellipsis && attrsUsed != attrs.size())
+        /* Nope, so show the first unexpected argument to the
+           user. */
+        throwUnexpectedArgument(state, lambda, up, attrs, pos);
+
+    return env;
 }
 
 void EvalState::callFunction(Value & fun, std::span<Value * const> args, Value & vRes, const PosIdx pos)
@@ -2162,96 +2223,76 @@ void EvalState::callFunction(Value & fun, std::span<Value * const> args, Value &
 
     forceValue(fun, pos);
 
-    Value vCur = fun;
+    if (args.empty()) {
+        vRes = fun;
+        return;
+    }
+
+    /* The function that is applied to the remaining `args`: at first
+       `fun`, then intermediate results, which are stored in `vTmp`. */
+    const Value * vCur = &fun;
+    Value vTmp;
 
     const Attr * functor;
 
-    while (args.size() > 0) {
+    while (true) {
 
-        if (vCur.isLambda()) {
+        if (vCur->isLambda()) {
 
-            ExprLambda & lambda(*vCur.lambda().fun);
+            auto [env, lambda] = vCur->lambda();
 
-            auto size = (!lambda.arg ? 0 : 1) + (lambda.getFormals() ? lambda.getFormals()->formals.size() : 0);
-            Env & env2(mem.allocEnv(size));
-            env2.up = vCur.lambda().env;
+            while (true) {
+                env = &bindArgument(*this, *lambda, *env, *args[0], pos);
+                args = args.subspan(1);
 
-            Displacement displ = 0;
+                nrFunctionCalls++;
+                if (countCalls)
+                    incrFunctionCall(lambda);
 
-            if (auto formals = lambda.getFormals()) {
-                try {
-                    forceAttrs(*args[0], lambda.pos, "while evaluating the value passed for the lambda argument");
-                } catch (Error & e) {
-                    addCallSiteTrace(*this, e, pos);
-                    throw;
-                }
-
-                if (lambda.arg)
-                    env2.values[displ++] = args[0];
-
-                /* For each formal argument, get the actual argument.  If
-                   there is no matching actual argument but the formal
-                   argument has a default, use the default. */
-                size_t attrsUsed = 0;
-                for (auto & i : formals->formals) {
-                    auto j = args[0]->attrs()->get(i.name);
-                    if (!j) {
-                        if (!i.def)
-                            throwMissingArgument(*this, lambda, *vCur.lambda().env, i.name, pos);
-                        env2.values[displ++] = delay(*this, env2, *i.def);
-                    } else {
-                        attrsUsed++;
-                        env2.values[displ++] = j->value;
-                    }
-                }
-
-                /* Check that each actual argument is listed as a formal
-                   argument (unless the attribute match specifies a `...'). */
-                if (!formals->ellipsis && attrsUsed != args[0]->attrs()->size())
-                    /* Nope, so show the first unexpected argument to the
-                       user. */
-                    throwUnexpectedArgument(*this, lambda, *vCur.lambda().env, *args[0]->attrs(), pos);
-            } else {
-                env2.values[displ++] = args[0];
+                /* The body of a function with several arguments is
+                   another function, so there is no need to create a
+                   value for that. */
+                if (args.empty() || lambda->body->kind != Expr::Kind::Lambda || debugRepl)
+                    break;
+                lambda = static_cast<ExprLambda *>(lambda->body);
             }
-
-            nrFunctionCalls++;
-            if (countCalls)
-                incrFunctionCall(&lambda);
 
             /* Evaluate the body. */
             try {
-                auto dts = debugRepl ? makeLambdaDebugTraceStacker(*this, lambda, env2) : nullptr;
+                auto dts = debugRepl ? makeLambdaDebugTraceStacker(*this, *lambda, *env) : nullptr;
 
-                vCur.reset();
-                lambda.body->eval(*this, env2, vCur);
+                if (args.empty()) {
+                    lambda->body->eval(*this, *env, vRes);
+                    return;
+                }
+
+                vTmp.reset();
+                lambda->body->eval(*this, *env, vTmp);
             } catch (Error & e) {
-                addLambdaCallTrace(*this, e, lambda, pos);
+                addLambdaCallTrace(*this, e, *lambda, pos);
                 throw;
             }
-
-            args = args.subspan(1);
         }
 
-        else if (vCur.isPrimOp()) {
+        else if (vCur->isPrimOp()) {
 
-            size_t argsLeft = vCur.primOp()->arity;
+            size_t argsLeft = vCur->primOp()->arity;
 
             if (args.size() < argsLeft) {
                 /* We don't have enough arguments, so create a tPrimOpApp chain. */
-                makeAppChain(*this, vCur, args, vRes);
+                makeAppChain(*this, *vCur, args, vRes);
                 return;
             } else {
                 /* We have all the arguments, so call the primop. */
-                auto * fn = vCur.primOp();
+                auto * fn = vCur->primOp();
 
                 nrPrimOpCalls++;
                 if (countCalls)
                     incrPrimOpCall(fn->name);
 
                 try {
-                    vCur.reset();
-                    fn->impl(*this, CallSite{pos}, args.data(), vCur);
+                    vTmp.reset();
+                    fn->impl(*this, CallSite{pos}, args.data(), vTmp);
                 } catch (Error & e) {
                     if (fn->addTrace)
                         addErrorTrace(e, pos, "while calling the '%1%' builtin", fn->name);
@@ -2262,10 +2303,10 @@ void EvalState::callFunction(Value & fun, std::span<Value * const> args, Value &
             }
         }
 
-        else if (vCur.isPrimOpApp()) {
+        else if (vCur->isPrimOpApp()) {
             /* Figure out the number of arguments still needed. */
             size_t argsDone = 0;
-            Value * primOp = &vCur;
+            const Value * primOp = vCur;
             while (primOp->isPrimOpApp()) {
                 argsDone++;
                 primOp = primOp->primOpApp().left;
@@ -2277,7 +2318,7 @@ void EvalState::callFunction(Value & fun, std::span<Value * const> args, Value &
 
             if (args.size() < argsLeft) {
                 /* We still don't have enough arguments, so extend the tPrimOpApp chain. */
-                makeAppChain(*this, vCur, args, vRes);
+                makeAppChain(*this, *vCur, args, vRes);
                 return;
             } else {
                 /* We have all the arguments, so call the primop with
@@ -2287,22 +2328,28 @@ void EvalState::callFunction(Value & fun, std::span<Value * const> args, Value &
                 if (countCalls)
                     incrPrimOpCall(fn->name);
 
-                callPrimOpApp(*this, vCur, *fn, argsDone, argsLeft, args, pos);
+                callPrimOpApp(*this, *vCur, *fn, argsDone, argsLeft, args, vTmp, pos);
 
                 args = args.subspan(argsLeft);
             }
         }
 
-        else if (vCur.isAttrs() && (functor = vCur.attrs()->get(s.functor))) {
-            callFunctor(*this, vCur, *functor, args[0], pos);
+        else if (vCur->isAttrs() && (functor = vCur->attrs()->get(s.functor))) {
+            callFunctor(*this, *vCur, *functor, args[0], vTmp, pos);
             args = args.subspan(1);
         }
 
         else
-            throwNotAFunction(*this, vCur, pos);
+            throwNotAFunction(*this, const_cast<Value &>(*vCur), pos);
+
+        if (args.empty())
+            break;
+        vCur = &vTmp;
     }
 
-    vRes = vCur;
+    /* Primops may write to their result several times, so they can't
+       be given `vRes`, which other threads may be waiting for. */
+    vRes = vTmp;
 }
 
 [[gnu::noinline, gnu::cold]]

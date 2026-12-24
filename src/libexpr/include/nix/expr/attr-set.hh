@@ -295,6 +295,39 @@ public:
     }
 
     /**
+     * Looks up names in increasing order. This is faster than `get()` if most attributes are looked up.
+     */
+    class OrderedLookup
+    {
+        const Bindings & attrs;
+
+        /**
+         * The first attribute whose name may be greater than the previous one, or nullptr if we use `get()`.
+         */
+        const Attr * next = nullptr;
+        const Attr * end = nullptr;
+
+    public:
+        OrderedLookup(const Bindings & attrs, size_t nrNames) noexcept
+            : attrs(attrs)
+        {
+            if (!attrs.isLayered() && attrs.numAttrs / 8 <= nrNames) {
+                next = attrs.attrs;
+                end = next + attrs.numAttrs;
+            }
+        }
+
+        const Attr * get(Symbol name) noexcept
+        {
+            if (!next)
+                return attrs.get(name);
+            while (next != end && next->name < name)
+                ++next;
+            return next != end && next->name == name ? next : nullptr;
+        }
+    };
+
+    /**
      * Check if the layer chain is full.
      */
     bool isLayerListFull() const noexcept
