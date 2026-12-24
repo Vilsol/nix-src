@@ -1,5 +1,6 @@
 #include "nix/store/async-path-writer.hh"
 #include "nix/store/derivations.hh"
+#include "nix/store/derivation-options.hh"
 #include "nix/store/derivation/aterm.hh"
 #include "nix/store/derivation/masked.hh"
 #include "nix/store/downstream-placeholder.hh"
@@ -1558,7 +1559,9 @@ static void derivationStrictInternal(
 
     /* Check whether attributes should be passed as a JSON file. */
     using nlohmann::json;
-    std::optional<StructuredAttrs> jsonObject;
+    /* The text of each member of the JSON object, by name. */
+    std::optional<std::map<std::string_view, std::string>> jsonMembers;
+    bool validJSON = true;
     auto pos = v.determinePos(noPos);
     auto attr = attrs->get(state.s.structuredAttrs);
     if (attr
@@ -1567,7 +1570,7 @@ static void derivationStrictInternal(
             pos,
             "while evaluating the `__structuredAttrs` "
             "attribute passed to builtins.derivationStrict"))
-        jsonObject = StructuredAttrs{};
+        jsonMembers.emplace();
 
     /* Check whether null attributes should be ignored. */
     bool ignoreNulls = false;
@@ -1706,12 +1709,15 @@ static void derivationStrictInternal(
                         provenance =
                             std::make_shared<const DerivationProvenance>(provenance, make_ref<nlohmann::json>(obj));
                     }
-                } else if (jsonObject) {
+                } else if (jsonMembers) {
 
                     if (i->name == state.s.structuredAttrs)
                         continue;
 
-                    jsonObject->structuredAttrs.emplace(key, printValueAsJSON(state, true, *i->value, pos, context));
+                    auto & member = (*jsonMembers)[key];
+                    validJSON &= printJSONString(member, key);
+                    member += ':';
+                    validJSON &= printValueAsJSON(state, true, *i->value, pos, member, context);
 
                     switch (i->name.getId()) {
                     case EvalState::s.builder.getId():
@@ -1838,13 +1844,28 @@ static void derivationStrictInternal(
         }
     }
 
-    if (jsonObject) {
+    if (jsonMembers) {
         /* The only other way `drv.structuredAttrs` can be set is when
-           `jsonObject` is not set. */
+           `jsonMembers` is not set. */
         assert(!drv.structuredAttrs);
-        drv.structuredAttrs = std::move(*jsonObject);
-        /* The derivation is serialised several times, for its hashes and for the store. */
-        drv.structuredAttrs->verbatim = drv.structuredAttrs->structuredAttrs.dump();
+        auto & tree = drv.structuredAttrs.emplace().structuredAttrs;
+        if (validJSON) {
+            /* Below we only need the text and the derivation options, so
+               don't build a tree of the rest. */
+            auto & text = drv.structuredAttrs->verbatim.emplace("{");
+            for (auto & [name, member] : *jsonMembers) {
+                if (isStructuredOption(name))
+                    tree.emplace(name, json::parse(std::string_view(member).substr(name.size() + 3)));
+                if (text.size() > 1)
+                    text += ',';
+                text += member;
+            }
+            text += '}';
+        } else
+            /* Using this throws an error that says what is wrong. */
+            for (auto & [name, _] : *jsonMembers)
+                tree.emplace(
+                    name, printValueAsJSON(state, true, *attrs->get(state.symbols.create(name))->value, pos, context));
     }
 
     /* Everything in the context of the strings in the derivation

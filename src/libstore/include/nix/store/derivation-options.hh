@@ -219,6 +219,12 @@ template<typename Input>
 using DerivationOptions = derivation::Options<Input>;
 
 /**
+ * Whether `derivationOptionsFromStructuredAttrs` looks at the structured
+ * attribute `name`, not counting warnings about attributes without effect.
+ */
+bool isStructuredOption(std::string_view name);
+
+/**
  * Parse this information from its legacy encoding as part of the
  * environment. This should not be used with nice greenfield formats
  * (e.g. JSON) but is necessary for supporting old formats (e.g.

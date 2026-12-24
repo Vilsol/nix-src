@@ -122,4 +122,39 @@ TEST_F(JSONValueTest, ToStringAcceptsExternal)
 
     ASSERT_EQ(getJSONValue(vAttrs), "\"external-json\"");
 }
+
+/* Writing text directly must give the same text and context as building
+   a tree and dumping that, since it determines derivation hashes. */
+TEST_F(JSONValueTest, textMatchesTree)
+{
+    for (auto expr : {
+             R"([ null true false 0 (-1) 9223372036854775807 [ ] { } [ [ ] { } ] ])",
+             R"([ 1.0 0.1 (-0.0) 1.5e-9 1.0e22 1.0e300 100000000000000000000.0 0.30000000000000004 ])",
+             R"({ z = 1; a = { c = 1; b.y = 2; b.x = [ { n = 1; m = 2; } ]; }; "" = 3; Z = 4; "é" = 5; "q\"\n" = 6; })",
+             R"([ "" "\"" "\\" "0123456789abcde\"" "0123456789abcdef" "0123456789abcdef\n" "\r\t/<>$" "é ☃ \" x" ])",
+             R"(builtins.fromJSON "[\"\\u0001\\u000b\\u001f\\u007f\\u0080\\ud83d\\ude00\\b\\f\"]")",
+             R"({ a = { outPath = "o"; b = 1; }; b = { __toString = self: self.x; x = "t"; }; c.outPath.d = 1; })",
+             R"(let d = derivation { name = "x"; system = "s"; builder = "b"; }; in [ d "${d}/y" d.drvPath ])",
+         }) {
+        auto v = eval(expr);
+        NixStringContext treeContext, textContext;
+        auto tree = printValueAsJSON(state, true, v, noPos, treeContext);
+        std::string text;
+        EXPECT_TRUE(printValueAsJSON(state, true, v, noPos, text, textContext));
+        EXPECT_EQ(text, tree.dump());
+        EXPECT_EQ(textContext, treeContext);
+    }
+}
+
+TEST_F(JSONValueTest, invalidUTF8)
+{
+    for (auto s : {"a\xff", "\xc3", "\xe2\x98", "\xc0\x80", "\xed\xa0\x80", "\x80"}) {
+        Value v;
+        v.mkString(s, state.mem);
+        NixStringContext context;
+        std::string text;
+        EXPECT_FALSE(printValueAsJSON(state, true, v, noPos, text, context));
+        EXPECT_THROW(getJSONValue(v), JSONSerializationError);
+    }
+}
 } /* namespace nix */

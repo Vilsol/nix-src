@@ -8,6 +8,8 @@
 #include "nix/util/util.hh"
 #include "nix/util/logging.hh"
 
+#include <algorithm>
+#include <array>
 #include <optional>
 #include <string>
 #include <variant>
@@ -16,11 +18,36 @@
 
 namespace nix {
 
+static constexpr std::array structuredOptionNames = std::to_array<std::string_view>({
+    "outputChecks",
+    "unsafeDiscardReferences",
+    "exportReferencesGraph",
+    "__sandboxProfile",
+    "__noChroot",
+    "__impureHostDeps",
+    "impureEnvVars",
+    "__darwinAllowLocalNetworking",
+    "requiredSystemFeatures",
+    "preferLocalBuild",
+    "allowSubstitutes",
+});
+
+bool isStructuredOption(std::string_view name)
+{
+    return std::ranges::contains(structuredOptionNames, name);
+}
+
+static const nlohmann::json * getStructuredOption(const StructuredAttrs & parsed, std::string_view name)
+{
+    assert(isStructuredOption(name));
+    return get(parsed.object(), name);
+}
+
 static std::optional<std::string>
 getStringAttr(const StringMap & env, const StructuredAttrs * parsed, const std::string & name)
 {
     if (parsed) {
-        if (auto * i = get(parsed->object(), name))
+        if (auto * i = getStructuredOption(*parsed, name))
             try {
                 return getString(*i);
             } catch (Error & e) {
@@ -37,7 +64,7 @@ getStringAttr(const StringMap & env, const StructuredAttrs * parsed, const std::
 static bool getBoolAttr(const StringMap & env, const StructuredAttrs * parsed, const std::string & name, bool def)
 {
     if (parsed) {
-        if (auto * i = get(parsed->object(), name))
+        if (auto * i = getStructuredOption(*parsed, name))
             try {
                 return getBoolean(*i);
             } catch (Error & e) {
@@ -55,7 +82,7 @@ static std::optional<StringSet>
 getStringSetAttr(const StringMap & env, const StructuredAttrs * parsed, const std::string & name)
 {
     if (parsed) {
-        if (auto * i = get(parsed->object(), name))
+        if (auto * i = getStructuredOption(*parsed, name))
             try {
                 return getStringSet(*i);
             } catch (Error & e) {
@@ -194,10 +221,8 @@ DerivationOptions<SingleDerivedPath> derivationOptionsFromStructuredAttrs(
     return {
         .outputChecks = [&]() -> OutputChecksVariant<SingleDerivedPath> {
             if (parsed) {
-                auto & structuredAttrs = parsed->object();
-
                 std::map<std::string, OutputChecks<SingleDerivedPath>, std::less<>> res;
-                if (auto * outputChecks = get(structuredAttrs, "outputChecks")) {
+                if (auto * outputChecks = getStructuredOption(*parsed, "outputChecks")) {
                     for (auto & [outputName, output_] : getObject(*outputChecks)) {
                         auto & output = getObject(output_);
 
@@ -258,7 +283,7 @@ DerivationOptions<SingleDerivedPath> derivationOptionsFromStructuredAttrs(
                 std::map<std::string, bool, std::less<>> res;
 
                 if (parsed) {
-                    if (auto * udr = get(parsed->object(), "unsafeDiscardReferences")) {
+                    if (auto * udr = getStructuredOption(*parsed, "unsafeDiscardReferences")) {
                         try {
                             for (auto & [outputName, output] : getObject(*udr))
                                 res.insert_or_assign(outputName, getBoolean(output));
@@ -291,7 +316,7 @@ DerivationOptions<SingleDerivedPath> derivationOptionsFromStructuredAttrs(
                 std::map<std::string, std::set<SingleDerivedPath>, std::less<>> ret;
 
                 if (parsed) {
-                    auto * e = get(parsed->object(), "exportReferencesGraph");
+                    auto * e = getStructuredOption(*parsed, "exportReferencesGraph");
                     if (!e)
                         return ret;
                     if (!e->is_object()) {
