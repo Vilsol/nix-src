@@ -783,9 +783,10 @@ public:
      * application, call the function and overwrite `v` with the
      * result.  Otherwise, this is a no-op.
      */
-    inline void forceValue(Value & v, const PosIdx pos)
+    [[gnu::always_inline]] inline void forceValue(Value & v, const PosIdx pos)
     {
-        v.force(*this, pos);
+        if (!v.isForced())
+            v.force(*this, pos);
     }
 
     /**

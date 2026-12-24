@@ -783,6 +783,17 @@ public:
     }
 
     /**
+     * Whether `force()` has nothing to do. Like `isFinished()`, except for failed values, which throw their error when
+     * they are forced.
+     */
+    [[gnu::always_inline]] bool isForced() const noexcept
+    {
+        auto p0_ = p0Atomic().load(std::memory_order_acquire);
+        auto pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
+        return (pd < pdThunk || pd > pdAwaited) && (p0_ & 0xff) != tFailed;
+    }
+
+    /**
      * Whether this value is currently being evaluated (i.e. is
      * pending or awaited). This is safe to call on a value that
      * another thread may be forcing.
