@@ -984,6 +984,11 @@ void Renderer::render(auto && sink, const auto & inputDrvs, bool dynDrvDep, bool
     sink(std::string_view(rest).substr(done));
 }
 
+void Renderer::unparse(Sink & sink)
+{
+    render(sink, inputs.drvs.map, hasDynamicDrvDep(inputs), /*maskOutputs=*/false);
+}
+
 std::string Renderer::unparse()
 {
     std::string s;
@@ -1002,7 +1007,7 @@ std::string Renderer::unparse()
 Hash Renderer::hashMasked(const masked::HashInputs::DrvMap & inputDrvs, bool maskOutputs)
 {
     HashSink sink(HashAlgorithm::SHA256);
-    render([&](std::string_view part) { sink(part); }, inputDrvs, /*dynDrvDep=*/false, maskOutputs);
+    render(sink, inputDrvs, /*dynDrvDep=*/false, maskOutputs);
     return sink.finish().hash;
 }
 

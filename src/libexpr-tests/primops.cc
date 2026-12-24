@@ -988,4 +988,28 @@ TEST_F(PrimOpTest, genListOverflow)
     }
 }
 
+/* Results of `derivationStrict` are remembered. Derivations that differ
+   must not be mixed up, even if an output hides the difference in the
+   environment. */
+TEST_F(PrimOpTest, derivationStrictRepeated)
+{
+    auto v = eval(R"(
+      let
+        drv = attrs: (derivationStrict ({ name = "x"; system = "s"; builder = "b"; } // attrs)).drvPath;
+      in
+      [
+        (drv { } == drv { })
+        (drv { a = 1; } == drv { a = "1"; })
+        (drv { a = 1; } != drv { a = 2; })
+        (drv { outputs = [ "a" "b" ]; } != drv { outputs = [ "b" "a" ]; })
+        (drv { name = "y"; outputs = [ "name" ]; } != drv { name = "z"; outputs = [ "name" ]; })
+      ]
+    )");
+    ASSERT_THAT(v, IsListOfSize(5));
+    for (auto elem : v.listView()) {
+        state.forceValue(*elem, noPos);
+        EXPECT_THAT(*elem, IsTrue());
+    }
+}
+
 } /* namespace nix */

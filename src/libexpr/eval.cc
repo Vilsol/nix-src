@@ -472,6 +472,7 @@ EvalState::EvalState(
     , debugRepl(nullptr)
     , debugStop(false)
     , trylevel(0)
+    , derivationCache(make_ref<decltype(derivationCache)::element_type>())
     , importResolutionCache(make_ref<decltype(importResolutionCache)::element_type>())
     , fileEvalCache(make_ref<decltype(fileEvalCache)::element_type>())
     , positionToDocComment(make_ref<decltype(positionToDocComment)::element_type>())
@@ -3968,7 +3969,13 @@ void EvalState::waitForAllPaths()
 
 void EvalState::waitForSources()
 {
-    asyncPathWriter->waitForEnsuredPaths();
+    try {
+        asyncPathWriter->waitForEnsuredPaths();
+    } catch (...) {
+        /* Whoever needs these paths later has to add them again. */
+        derivationCache->clear();
+        throw;
+    }
 }
 
 void EvalState::waitForPath(const SourcePath & path)

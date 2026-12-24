@@ -42,6 +42,8 @@ public:
 
     std::string unparse();
 
+    void unparse(Sink & sink);
+
     masked::MaskedHash hashInput();
 };
 

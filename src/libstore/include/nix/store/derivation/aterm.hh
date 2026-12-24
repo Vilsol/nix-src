@@ -132,6 +132,8 @@ public:
      */
     std::string unparse();
 
+    void unparse(Sink & sink);
+
     /**
      * The same as `masked::hashDerivation` of the derivation with
      * `inputDrvs` in place of its input derivations and, if

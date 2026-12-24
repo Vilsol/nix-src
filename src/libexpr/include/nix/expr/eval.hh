@@ -555,6 +555,13 @@ public:
      */
     std::map<const Hash, ref<eval_cache::EvalCache>> evalCaches;
 
+    /**
+     * Results of `derivationStrict` by a hash of the derivation before
+     * its output paths are filled in. The same packages are often
+     * instantiated again, e.g. by other instances of Nixpkgs.
+     */
+    const ref<boost::concurrent_flat_map<Hash, RootValue>> derivationCache;
+
 private:
 
     /**

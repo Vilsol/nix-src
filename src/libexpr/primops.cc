@@ -1954,6 +1954,45 @@ static void derivationStrictInternal(
             .debugThrow();
     }
 
+    /* Blank for now, filled in below. */
+    for (auto & i : outputs) {
+        if (!isSubmittingOutputs)
+            drv.env[i] = "";
+        drv.outputs.insert_or_assign(i, DerivationOutput::Deferred{});
+    }
+
+    /* The rest is a function of what is hashed here. Exceptions are
+       derivations that may cause a warning each time (an empty hash, an
+       `exportReferencesGraph` of the wrong type), and those that can't
+       be rendered, for the order of errors. */
+    std::optional<Hash> cacheKey;
+    if (!(outputHash && outputHash->empty())
+        && !(drv.structuredAttrs && drv.structuredAttrs->object().contains("exportReferencesGraph")) && validJSON
+        && !outputs.contains(StructuredAttrs::envVarName)) {
+        HashSink sink(HashAlgorithm::SHA256);
+        sink << drvName << contentAddressed << isImpure << outputHash.value_or("")
+             << (outputHashAlgo ? printHashAlgo(*outputHashAlgo) : "")
+             << (ingestionMethod ? ingestionMethod->render() : "");
+        instantiation.unparse(sink);
+        cacheKey = sink.finish().hash;
+
+        Value * known = nullptr;
+        state.derivationCache->cvisit(*cacheKey, [&](auto & i) { known = *i.second; });
+        if (known) {
+            /* Don't share the set, since printing shows shared ones as `«repeated»`. */
+            auto attrs = state.buildBindings(known->attrs()->size());
+            for (auto & i : *known->attrs())
+                attrs.insert(i);
+            v.mkAttrs(attrs.alreadySorted());
+            printMsg(
+                lvlChatty,
+                "instantiated '%1%' -> '%2%'",
+                drvName,
+                v.attrs()->get(state.s.drvPath)->value->string_view());
+            return;
+        }
+    }
+
     if (outputHash) {
         /* Handle fixed-output derivations.
 
@@ -2015,11 +2054,6 @@ static void derivationStrictInternal(
            environment variables have an empty value.  This ensures
            that changes in the set of output names do get reflected in
            the hash. */
-        for (auto & i : outputs) {
-            drv.env[i] = "";
-            drv.outputs.insert_or_assign(i, DerivationOutput::Deferred{});
-        }
-
         instantiation.fillInOutputPaths();
     }
 
@@ -2060,6 +2094,12 @@ static void derivationStrictInternal(
         mkOutputString(state, result, drvPath, i);
 
     v.mkAttrs(result);
+
+    if (cacheKey) {
+        auto known = state.allocValue();
+        *known = v;
+        state.derivationCache->try_emplace(*cacheKey, known);
+    }
 }
 
 /* Construct (as a unobservable side effect) a Nix derivation
