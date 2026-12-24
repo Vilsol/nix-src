@@ -1487,22 +1487,22 @@ static void addEvalTrace(EvalState & state, Error & e, PosIdx pos, std::string_v
 
 inline bool EvalState::evalBool(Env & env, Expr * e, std::string_view errorCtx)
 {
-    PosIdx pos = e->getPos();
     try {
+        if (e->kind == Expr::Kind::Bool)
+            return static_cast<ExprBool *>(e)->evalBool(*this, env);
         Value vTmp;
         auto & v = evalOperand(*this, env, *e, vTmp);
         if (!v.isBool())
-            throwNotBool(*this, v, env, *e, pos);
+            throwNotBool(*this, v, env, *e, e->getPos());
         return v.boolean();
-    } catch (Error & e) {
-        addEvalTrace(*this, e, pos, errorCtx);
+    } catch (Error & error) {
+        addEvalTrace(*this, error, e->getPos(), errorCtx);
         throw;
     }
 }
 
 inline Value & EvalState::evalAttrs(Env & env, Expr * e, Value & vTmp, std::string_view errorCtx)
 {
-    PosIdx pos = e->getPos();
     try {
         auto & v = evalOperand(*this, env, *e, vTmp);
         if (!v.isAttrs())
@@ -1511,8 +1511,8 @@ inline Value & EvalState::evalAttrs(Env & env, Expr * e, Value & vTmp, std::stri
                 .withFrame(env, *e)
                 .debugThrow();
         return v;
-    } catch (Error & e) {
-        e.addTrace(positions[pos], errorCtx);
+    } catch (Error & error) {
+        error.addTrace(positions[e->getPos()], errorCtx);
         throw;
     }
 }
@@ -1963,7 +1963,7 @@ Symbol ExprSelect::evalExceptFinalSelect(EvalState & state, Env & env, Value & a
     return name;
 }
 
-void ExprOpHasAttr::eval(EvalState & state, Env & env, Value & v)
+bool ExprOpHasAttr::evalBool(EvalState & state, Env & env)
 {
     Value vTmp;
     Value * vAttrs = &evalOperand(state, env, *e, vTmp, "in the argument of '?'");
@@ -1975,12 +1975,11 @@ void ExprOpHasAttr::eval(EvalState & state, Env & env, Value & v)
         if (vAttrs->isAttrs() && (j = vAttrs->attrs()->get(name))) {
             vAttrs = j->value;
         } else {
-            v.mkBool(false);
-            return;
+            return false;
         }
     }
 
-    v.mkBool(true);
+    return true;
 }
 
 void ExprLambda::eval(EvalState & state, Env & env, Value & v)
@@ -2488,9 +2487,9 @@ void ExprAssert::eval(EvalState & state, Env & env, Value & v)
     [[gnu::musttail]] return body->eval(state, env, v);
 }
 
-void ExprOpNot::eval(EvalState & state, Env & env, Value & v)
+bool ExprOpNot::evalBool(EvalState & state, Env & env)
 {
-    v.mkBool(!state.evalBool(env, e, "in the argument of '!'"));
+    return !state.evalBool(env, e, "in the argument of '!'");
 }
 
 /**
@@ -2507,43 +2506,40 @@ static bool eqOperands(EvalState & state, Value & v1, Value & v2, const PosIdx p
     return state.eqValues(v1, v2, pos, errorCtx);
 }
 
-void ExprOpEq::eval(EvalState & state, Env & env, Value & v)
+bool ExprOpEq::evalBool(EvalState & state, Env & env)
 {
     Value vTmp1;
     auto & v1 = evalOperand(state, env, *e1, vTmp1, "in the left operand of '=='");
     Value vTmp2;
     auto & v2 = evalOperand(state, env, *e2, vTmp2, "in the right operand of '=='");
-    v.mkBool(eqOperands(state, v1, v2, pos, "while testing two values for equality"));
+    return eqOperands(state, v1, v2, pos, "while testing two values for equality");
 }
 
-void ExprOpNEq::eval(EvalState & state, Env & env, Value & v)
+bool ExprOpNEq::evalBool(EvalState & state, Env & env)
 {
     Value vTmp1;
     auto & v1 = evalOperand(state, env, *e1, vTmp1, "in the left operand of '!='");
     Value vTmp2;
     auto & v2 = evalOperand(state, env, *e2, vTmp2, "in the right operand of '!='");
-    v.mkBool(!eqOperands(state, v1, v2, pos, "while testing two values for inequality"));
+    return !eqOperands(state, v1, v2, pos, "while testing two values for inequality");
 }
 
-void ExprOpAnd::eval(EvalState & state, Env & env, Value & v)
+bool ExprOpAnd::evalBool(EvalState & state, Env & env)
 {
-    v.mkBool(
-        state.evalBool(env, e1, "in the left operand of '&&'")
-        && state.evalBool(env, e2, "in the right operand of '&&'"));
+    return state.evalBool(env, e1, "in the left operand of '&&'")
+           && state.evalBool(env, e2, "in the right operand of '&&'");
 }
 
-void ExprOpOr::eval(EvalState & state, Env & env, Value & v)
+bool ExprOpOr::evalBool(EvalState & state, Env & env)
 {
-    v.mkBool(
-        state.evalBool(env, e1, "in the left operand of '||'")
-        || state.evalBool(env, e2, "in the right operand of '||'"));
+    return state.evalBool(env, e1, "in the left operand of '||'")
+           || state.evalBool(env, e2, "in the right operand of '||'");
 }
 
-void ExprOpImpl::eval(EvalState & state, Env & env, Value & v)
+bool ExprOpImpl::evalBool(EvalState & state, Env & env)
 {
-    v.mkBool(
-        !state.evalBool(env, e1, "in the left operand of '->'")
-        || state.evalBool(env, e2, "in the right operand of '->'"));
+    return !state.evalBool(env, e1, "in the left operand of '->'")
+           || state.evalBool(env, e2, "in the right operand of '->'");
 }
 
 void ExprOpUpdate::eval(EvalState & state, Env & env, Value & v)

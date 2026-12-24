@@ -60,6 +60,7 @@ EXPAND_AS_DEFINED      =                    \
   JSON_IMPL_WITH_XP_FEATURES_INNER          \
   MakeBinOp                                 \
   MakeBinOpMembers                          \
+  MakeBoolOp                                \
   MakeError                                 \
   COMMON_METHODS                            \
   NIX_VALUE_STORAGE_FOR_EACH_FIELD          \

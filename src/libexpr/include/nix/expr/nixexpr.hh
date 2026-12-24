@@ -105,7 +105,7 @@ struct Expr
     /**
      * Identifies the types of expressions that are common and simple enough to handle them without a virtual call.
      */
-    enum class Kind : uint8_t { Var, Lambda, Other };
+    enum class Kind : uint8_t { Var, Lambda, Bool, Other };
 
     const Kind kind;
 
@@ -163,6 +163,32 @@ struct Expr
 #define COMMON_METHODS                                                         \
     void show(const SymbolTable & symbols, std::ostream & str) const override; \
     void eval(EvalState & state, Env & env, Value & v) override;               \
+    void bindVars(EvalState & es, const std::shared_ptr<const StaticEnv> & env) override;
+
+/**
+ * An operator whose result is a Boolean.
+ */
+struct ExprBool : Expr
+{
+    ExprBool()
+        : Expr(Kind::Bool)
+    {
+    }
+
+    /**
+     * Like `eval()`, but without creating a value, which would be superfluous e.g. for the condition of an `if`.
+     */
+    virtual bool evalBool(EvalState & state, Env & env) = 0;
+
+    void eval(EvalState & state, Env & env, Value & v) override
+    {
+        v.mkBool(evalBool(state, env));
+    }
+};
+
+#define BOOL_METHODS                                                           \
+    void show(const SymbolTable & symbols, std::ostream & str) const override; \
+    bool evalBool(EvalState & state, Env & env) override;                      \
     void bindVars(EvalState & es, const std::shared_ptr<const StaticEnv> & env) override;
 
 struct ExprInt : Expr
@@ -363,7 +389,7 @@ struct ExprSelect : Expr
     COMMON_METHODS
 };
 
-struct ExprOpHasAttr : Expr
+struct ExprOpHasAttr : ExprBool
 {
     Expr * e;
     std::span<AttrName> attrPath;
@@ -380,7 +406,7 @@ struct ExprOpHasAttr : Expr
         return e->getPos();
     }
 
-    COMMON_METHODS
+    BOOL_METHODS
 };
 
 struct ExprAttrs : Expr
@@ -740,7 +766,7 @@ struct ExprAssert : Expr
     COMMON_METHODS
 };
 
-struct ExprOpNot : Expr
+struct ExprOpNot : ExprBool
 {
     Expr * e;
     ExprOpNot(Expr * e)
@@ -751,7 +777,7 @@ struct ExprOpNot : Expr
         return e->getPos();
     }
 
-    COMMON_METHODS
+    BOOL_METHODS
 };
 
 #define MakeBinOpMembers(name, s)                                                        \
@@ -777,29 +803,32 @@ struct ExprOpNot : Expr
         e1->bindVars(es, env);                                                           \
         e2->bindVars(es, env);                                                           \
     }                                                                                    \
-    void eval(EvalState & state, Env & env, Value & v) override;                         \
     PosIdx getPos() const override                                                       \
     {                                                                                    \
         return pos;                                                                      \
     }
 
-#define MakeBinOp(name, s)        \
-    struct name : Expr            \
-    {                             \
-        MakeBinOpMembers(name, s) \
+#define MakeBoolOp(name, s)                                   \
+    struct name : ExprBool                                    \
+    {                                                         \
+        MakeBinOpMembers(name, s);                            \
+        bool evalBool(EvalState & state, Env & env) override; \
     };
 
-MakeBinOp(ExprOpEq, "==");
-MakeBinOp(ExprOpNEq, "!=");
-MakeBinOp(ExprOpAnd, "&&");
-MakeBinOp(ExprOpOr, "||");
-MakeBinOp(ExprOpImpl, "->");
-MakeBinOp(ExprOpConcatLists, "++");
+#define MakeBinOp(name, s)                                           \
+    struct name : Expr                                               \
+    {                                                                \
+        MakeBinOpMembers(name, s);                                   \
+        void eval(EvalState & state, Env & env, Value & v) override; \
+    };
 
-struct ExprOpUpdate : Expr
-{
-    MakeBinOpMembers(ExprOpUpdate, "//")
-};
+MakeBoolOp(ExprOpEq, "==");
+MakeBoolOp(ExprOpNEq, "!=");
+MakeBoolOp(ExprOpAnd, "&&");
+MakeBoolOp(ExprOpOr, "||");
+MakeBoolOp(ExprOpImpl, "->");
+MakeBinOp(ExprOpConcatLists, "++");
+MakeBinOp(ExprOpUpdate, "//");
 
 struct ExprConcatStrings : Expr
 {
