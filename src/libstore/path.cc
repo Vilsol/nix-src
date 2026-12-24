@@ -2,6 +2,7 @@
 
 #include "nix/store/store-dir-config.hh"
 #include "nix/util/json-utils.hh"
+#include "nix/util/strings-inline.hh"
 
 namespace nix {
 
@@ -154,7 +155,7 @@ std::expected<StorePath, BadStorePathReason> StorePath::parse(std::string_view b
 }
 
 StorePath::StorePath(const Hash & hash, std::string_view _name)
-    : baseName((hash.to_string(HashFormat::Nix32, false) + "-").append(std::string(_name)))
+    : baseName(concatStrings(hash.to_string(HashFormat::Nix32, false), "-", _name))
 {
     if (auto res = validateStorePathName(name()); !res)
         throwBadPathName(res.error(), baseName, name());

@@ -1,5 +1,6 @@
 #include "nix/util/source-path.hh"
 #include "nix/util/util.hh"
+#include "nix/util/strings-inline.hh"
 #include "nix/store/store-dir-config.hh"
 #include "nix/store/derivations.hh"
 #include "nix/store/globals.hh"
@@ -98,7 +99,7 @@ bool StoreDirConfig::isStorePath(std::string_view path) const
 
 std::string StoreDirConfig::printStorePath(const StorePath & path) const
 {
-    return (storeDir + "/").append(path.to_string());
+    return concatStrings(storeDir, "/", path.to_string());
 }
 
 StringSet StoreDirConfig::printStorePathSet(const StorePathSet & paths) const
@@ -121,7 +122,7 @@ to match.
 StorePath StoreDirConfig::makeStorePath(std::string_view type, std::string_view hash, std::string_view name) const
 {
     /* e.g., "source:sha256:1abc...:/nix/store:foo.tar.gz" */
-    auto s = std::string(type) + ":" + std::string(hash) + ":" + storeDir + ":" + std::string(name);
+    auto s = concatStrings(type, ":", hash, ":", storeDir, ":", name);
     auto h = compressHash(hashString(HashAlgorithm::SHA256, s), 20);
     return StorePath(h, name);
 }
@@ -142,8 +143,10 @@ StorePath StoreDirConfig::makeOutputPath(std::string_view id, const Hash & hash,
 static std::string makeType(const StoreDirConfig & store, std::string && type, const StoreReferences & references)
 {
     for (auto & i : references.others) {
-        type += ":";
-        type += store.printStorePath(i);
+        type += ':';
+        type += store.storeDir;
+        type += '/';
+        type += i.to_string();
     }
     if (references.self)
         type += ":self";

@@ -1691,7 +1691,7 @@ static void derivationStrictInternal(
                                  .coerceToString(
                                      pos, *elem, context, "while evaluating an element of the argument list", true)
                                  .toOwned();
-                    drv.args.push_back(s);
+                    drv.args.push_back(std::move(s));
                 }
                 break;
             /* All other attributes are passed to the builder through
@@ -1783,35 +1783,37 @@ static void derivationStrictInternal(
                 } else {
                     auto s = state.coerceToString(noPos, *i->value, context, context_below, true).toOwned();
 
-                    /* Re-interpret the attribute's value as a list of
-                       strings.
-
-                       We may wish to warn here better future-compat
-                       later, e.g. requiring that it be a list of
-                       strings without spaces to begin with. */
-                    auto forceStringList = [&] { return tokenizeString<Strings>(s); };
-
                     if (i->name == state.s.json) {
                         warnAttr(HintFmt(
                             "setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. Set '__structuredAttrs = true' instead."));
                         drv.structuredAttrs = StructuredAttrs::parse(s);
                     } else {
-                        drv.env.emplace(key, s);
+                        /* Few of them are needed again, so don't copy all. */
+                        const auto & value = drv.env.emplace(key, std::move(s)).first->second;
+
+                        /* Re-interpret the attribute's value as a list of
+                           strings.
+
+                           We may wish to warn here better future-compat
+                           later, e.g. requiring that it be a list of
+                           strings without spaces to begin with. */
+                        auto forceStringList = [&] { return tokenizeString<Strings>(value); };
+
                         switch (i->name.getId()) {
                         case EvalState::s.builder.getId():
-                            drv.builder = std::move(s);
+                            drv.builder = value;
                             break;
                         case EvalState::s.system.getId():
-                            drv.platform = std::move(s);
+                            drv.platform = value;
                             break;
                         case EvalState::s.outputHash.getId():
-                            outputHash = std::move(s);
+                            outputHash = value;
                             break;
                         case EvalState::s.outputHashAlgo.getId():
-                            outputHashAlgo = parseHashAlgoOpt(s);
+                            outputHashAlgo = parseHashAlgoOpt(value);
                             break;
                         case EvalState::s.outputHashMode.getId():
-                            handleHashMode(s);
+                            handleHashMode(value);
                             break;
                         case EvalState::s.outputs.getId():
                             handleOutputs(forceStringList());

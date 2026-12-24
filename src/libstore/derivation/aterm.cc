@@ -632,7 +632,15 @@ static void printStorePathString(std::string & res, std::string_view pathS, bool
 static void
 printStorePath(const StoreDirConfig & store, std::string & res, const StorePath & path, bool supportWindowsStoreDir)
 {
-    printStorePathString(res, store.printStorePath(path), supportWindowsStoreDir);
+    if (supportWindowsStoreDir)
+        printString(res, store.printStorePath(path));
+    else {
+        res += '"';
+        res += store.storeDir;
+        res += '/';
+        res += path.to_string();
+        res += '"';
+    }
 }
 
 static void printStorePaths(
