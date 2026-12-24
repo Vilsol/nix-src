@@ -190,6 +190,8 @@ struct CmdEval : MixJSON, InstallableValueCommand, MixReadOnlyOption
                 }
             }
         }
+
+        state->waitForSources();
     }
 };
 

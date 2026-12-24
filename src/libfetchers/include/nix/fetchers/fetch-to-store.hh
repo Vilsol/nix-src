@@ -9,10 +9,15 @@
 
 namespace nix {
 
+struct AsyncPathWriter;
+
 enum struct FetchMode { DryRun, Copy };
 
 /**
  * Copy the `path` to the Nix store.
+ *
+ * @param writer If set, the store path may be written later by this
+ * writer, and whoever reads it must wait for that.
  */
 StorePath fetchToStore(
     const fetchers::Settings & settings,
@@ -22,7 +27,8 @@ StorePath fetchToStore(
     std::string_view name = "source",
     ContentAddressMethod method = ContentAddressMethod::Raw::NixArchive,
     PathFilter * filter = nullptr,
-    RepairFlag repair = NoRepair);
+    RepairFlag repair = NoRepair,
+    AsyncPathWriter * writer = nullptr);
 
 std::pair<StorePath, Hash> fetchToStore2(
     const fetchers::Settings & settings,
@@ -32,7 +38,8 @@ std::pair<StorePath, Hash> fetchToStore2(
     std::string_view name = "source",
     ContentAddressMethod method = ContentAddressMethod::Raw::NixArchive,
     PathFilter * filter = nullptr,
-    RepairFlag repair = NoRepair);
+    RepairFlag repair = NoRepair,
+    AsyncPathWriter * writer = nullptr);
 
 fetchers::Cache::Key
 makeSourcePathToHashCacheKey(std::string_view fingerprint, ContentAddressMethod method, const CanonPath & path);

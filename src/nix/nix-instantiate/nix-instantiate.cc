@@ -99,6 +99,8 @@ void processExpr(
             }
         }
     }
+
+    state.waitForSources();
 }
 
 static int main_nix_instantiate(int argc, char ** argv)

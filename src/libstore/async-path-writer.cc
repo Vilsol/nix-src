@@ -5,11 +5,15 @@
 #include "nix/store/worker-protocol.hh"
 #include "nix/util/archive.hh"
 #include "nix/util/provenance.hh"
+#include "nix/util/signals.hh"
 
+#include <atomic>
 #include <thread>
 #include <future>
 
 namespace nix {
+
+thread_local bool AsyncPathWriter::inWriterThread = false;
 
 struct AsyncPathWriterImpl : AsyncPathWriter
 {
@@ -19,11 +23,12 @@ struct AsyncPathWriterImpl : AsyncPathWriter
     {
         StorePath storePath;
         std::string contents;
-        std::string name;
         Hash hash;
         StorePathSet references;
         RepairFlag repair;
         std::shared_ptr<const Provenance> provenance;
+        /* Adds a path that is not a text file, see `ensurePath()`. */
+        std::function<StorePath()> add;
         std::promise<void> promise;
     };
 
@@ -35,12 +40,24 @@ struct AsyncPathWriterImpl : AsyncPathWriter
            that have been written (or have failed). Items are written
            in the order they were queued. */
         uint64_t queued = 0, written = 0;
+        /* What `ensurePath()` keeps in memory. */
+        uint64_t size = 0;
         /* The first error since the last `waitForAllPaths()`. */
         std::exception_ptr error;
+        /* The first error that concerns `ensurePath()`. */
+        std::exception_ptr ensureError;
         bool quit = false;
     };
 
+    static constexpr uint64_t maxSize = 64 * 1024 * 1024;
+
     Sync<State> state_;
+
+    /* Number of items that have not been written (yet). */
+    std::atomic<uint64_t> nrPending{0};
+
+    /* Whether `State::ensureError` is set. */
+    std::atomic<bool> ensureFailed{false};
 
     std::thread workerThread;
 
@@ -53,9 +70,17 @@ struct AsyncPathWriterImpl : AsyncPathWriter
         : store(store)
     {
         workerThread = std::thread([&]() {
+            inWriterThread = true;
+            /* It may block, e.g. if another process has locked a path. */
+            ReceiveInterrupts receiveInterrupts;
+
+            /* Later errors may be due to paths that are missing because
+               of this one. */
+            std::exception_ptr firstError;
+
             while (true) {
                 std::vector<Item> items;
-                uint64_t batchEnd;
+                uint64_t batchEnd, batchSize;
 
                 {
                     auto state(state_.lock());
@@ -64,16 +89,23 @@ struct AsyncPathWriterImpl : AsyncPathWriter
                         return;
                     std::swap(items, state->items);
                     batchEnd = state->queued;
+                    batchSize = state->size;
                 }
 
                 std::exception_ptr error;
+                /* Whether what `ensurePath()` was called for is done. */
+                bool ensured = false;
 
                 try {
-                    writePaths(items);
+                    writePaths(items, ensured);
                     for (auto & item : items)
                         item.promise.set_value();
+                    nrPending -= items.size();
+                    firstError = nullptr;
                 } catch (...) {
-                    error = std::current_exception();
+                    if (!firstError)
+                        firstError = std::current_exception();
+                    error = ensured ? firstError : std::current_exception();
                     for (auto & item : items)
                         item.promise.set_exception(error);
                 }
@@ -81,8 +113,14 @@ struct AsyncPathWriterImpl : AsyncPathWriter
                 {
                     auto state(state_.lock());
                     state->written = batchEnd;
+                    state->size -= batchSize;
                     if (error && !state->error)
                         state->error = error;
+                    if (error && !ensured && !state->ensureError
+                        && std::ranges::any_of(items, [](auto & item) { return (bool) item.add; })) {
+                        state->ensureError = error;
+                        ensureFailed = true;
+                    }
                 }
                 writtenCV.notify_all();
             }
@@ -117,31 +155,77 @@ struct AsyncPathWriterImpl : AsyncPathWriter
         if (settings.readOnlyMode)
             return storePath;
 
-        auto state(state_.lock());
-
-        /* If we've already written or queued this path, there is
-           nothing to do. This also applies when `repair` is set,
-           since the first request already repaired it. */
-        if (state->futures.contains(storePath))
-            return storePath;
-
-        std::promise<void> promise;
-        state->futures.emplace(storePath, promise.get_future());
-        state->items.push_back(
+        enqueue(
+            *state_.lock(),
             Item{
                 .storePath = storePath,
                 .contents = std::move(contents),
-                .name = std::move(name),
                 .hash = hash,
                 .references = std::move(references),
                 .repair = repair,
                 .provenance = provenance,
-                .promise = std::move(promise),
             });
-        state->queued++;
-        wakeupCV.notify_all();
 
         return storePath;
+    }
+
+    /**
+     * Whether a path is queued or has been written. If writing it has
+     * failed, forget that, so that it can be tried again.
+     */
+    bool isQueued(State & state, const StorePath & path)
+    {
+        auto i = state.futures.find(path);
+        if (i == state.futures.end())
+            return false;
+        if (i->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+            try {
+                i->second.get();
+            } catch (...) {
+                state.futures.erase(i);
+                return false;
+            }
+        return true;
+    }
+
+    void enqueue(State & state, Item && item)
+    {
+        /* If we've already written or queued this path, there is
+           nothing to do. This also applies when `repair` is set,
+           since the first request already repaired it. */
+        if (isQueued(state, item.storePath))
+            return;
+
+        state.futures.emplace(item.storePath, item.promise.get_future());
+        nrPending++;
+        state.items.push_back(std::move(item));
+        state.queued++;
+        wakeupCV.notify_all();
+    }
+
+    void ensurePath(const StorePath & path, std::function<StorePath()> add, uint64_t size) override
+    {
+        auto state(state_.lock());
+
+        /* Don't let sources pile up in memory. */
+        state.wait(writtenCV, [&] { return state->size <= maxSize; });
+
+        if (isQueued(*state, path))
+            return;
+
+        state->size += size;
+        enqueue(*state, Item{.storePath = path, .hash = Hash::dummy, .repair = NoRepair, .add = std::move(add)});
+    }
+
+    bool contains(const StorePath & path) override
+    {
+        auto state(state_.lock());
+        return isQueued(*state, path);
+    }
+
+    bool isBusy() override
+    {
+        return nrPending;
     }
 
     void waitForPath(const StorePath & path) override
@@ -168,7 +252,25 @@ struct AsyncPathWriterImpl : AsyncPathWriter
             std::rethrow_exception(error);
     }
 
-    void writePaths(const std::vector<Item> & items)
+    void waitForEnsuredPaths() override
+    {
+        auto state(state_.lock());
+        auto target = state->queued;
+        state.wait(writtenCV, [&] { return state->written >= target; });
+        if (auto error = std::exchange(state->ensureError, nullptr)) {
+            ensureFailed = false;
+            std::rethrow_exception(error);
+        }
+    }
+
+    void checkEnsuredPaths() override
+    {
+        if (ensureFailed)
+            if (auto error = state_.lock()->ensureError)
+                std::rethrow_exception(error);
+    }
+
+    void writePaths(const std::vector<Item> & items, bool & ensured)
     {
         /* Filter out the paths that the store already has. Add temp
            roots first so that a path found to be valid cannot be
@@ -180,6 +282,18 @@ struct AsyncPathWriterImpl : AsyncPathWriter
         store->addTempRoots(allPaths);
 
         auto valid = store->queryValidPaths(allPaths);
+
+        /* These don't have references, but others may refer to them. */
+        for (auto & item : items)
+            if (item.add && !valid.contains(item.storePath)) {
+                auto storePath = item.add();
+                if (storePath != item.storePath)
+                    throw Error(
+                        "path '%s' was added to the store as '%s'",
+                        store->printStorePath(item.storePath),
+                        store->printStorePath(storePath));
+            }
+        ensured = true;
 
         /* Send the remaining paths in spans that a daemon adds with one
            call, see `WorkerProto::addMultipleBatchBytes`. Items are in
@@ -201,7 +315,7 @@ struct AsyncPathWriterImpl : AsyncPathWriter
         };
 
         for (auto & item : items) {
-            if (!item.repair && valid.contains(item.storePath))
+            if (item.add || (!item.repair && valid.contains(item.storePath)))
                 continue;
 
             if (!canBatch) {

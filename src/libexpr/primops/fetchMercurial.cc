@@ -65,6 +65,7 @@ static void prim_fetchMercurial(EvalState & state, CallSite callSite, Value * co
     // FIXME: git externals probably can be used to bypass the URI
     // whitelist. Ah well.
     state.checkURI(url);
+    state.waitForPathsInURL(url);
 
     if (state.settings.pureEval && !rev)
         throw Error("in pure evaluation mode, 'fetchMercurial' requires a Mercurial revision");

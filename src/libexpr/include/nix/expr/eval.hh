@@ -470,6 +470,8 @@ public:
      */
     RepairFlag repair;
 
+    ref<AsyncPathWriter> asyncPathWriter;
+
     /**
      * The accessor corresponding to `store`.
      */
@@ -515,8 +517,6 @@ public:
     std::atomic<int> trylevel;
     std::list<DebugTrace> debugTraces;
     boost::unordered_flat_map<const Expr *, const std::shared_ptr<const StaticEnv>> exprEnvs;
-
-    ref<AsyncPathWriter> asyncPathWriter;
 
     const std::shared_ptr<const StaticEnv> getStaticEnv(const Expr & expr) const
     {
@@ -1207,6 +1207,26 @@ public:
     void waitForPath(const StorePath & path);
     void waitForPath(const SingleDerivedPath & path);
     void waitForAllPaths();
+
+    /**
+     * Wait for the sources that have been added to the store. Must be
+     * called at the end by commands that don't wait for something that
+     * depends on them, or else errors would go unnoticed. Each error is
+     * thrown once.
+     */
+    void waitForSources();
+
+    /**
+     * Wait for the store path that contains `path`, if any. Needed
+     * before reading a path that may have come from a string whose
+     * context was discarded.
+     */
+    void waitForPath(const SourcePath & path);
+
+    /**
+     * Wait for the store paths that a URL refers to.
+     */
+    void waitForPathsInURL(std::string_view url);
 
 private:
 

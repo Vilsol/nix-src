@@ -100,6 +100,9 @@ UnresolvedApp InstallableValue::toApp(EvalState & state)
                     c.raw));
         }
 
+        /* The program may be in a source, with or without a context. */
+        state.waitForSources();
+
         return UnresolvedApp{App{
             .context = std::move(context2),
             .program = state.devirtualize(program, context),

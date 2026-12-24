@@ -229,6 +229,11 @@ ReplExitStatus NixRepl::mainLoop()
             continue;
         } catch (Error & e) {
             printMsg(lvlError, e.msg());
+            // Don't let the next command fail because of the same error.
+            try {
+                state->waitForSources();
+            } catch (Error &) {
+            }
         } catch (Interrupted & e) {
             printMsg(lvlError, e.msg());
         }
@@ -694,10 +699,12 @@ ProcessLineResult NixRepl::processLine(std::string line)
             Value v;
             expr->eval(*state, *env, v);
             state->forceValue(v, v.determinePos(noPos));
+            state->waitForSources();
 
             auto suspension = logger->suspend();
             printValue(std::cout, v, 1);
             std::cout << std::endl;
+            state->waitForSources();
         } else {
             ExprAttrs * bindings = nullptr;
             try {

@@ -55,6 +55,8 @@ PrimOp getFlake(const Settings & settings)
                     "In 'builtins.getFlake', the flakeref '%s' has string context, but that's not allowed. This may become a fatal error in the future.",
                     flakeRefS);
 
+            state.waitForPathsInURL(flakeRefS);
+
             auto flakeRef = nix::parseFlakeRef(flakeRefS, {}, true);
             if (state.settings.pureEval && !flakeRef.input.isLocked(state.fetchSettings))
                 throw Error(

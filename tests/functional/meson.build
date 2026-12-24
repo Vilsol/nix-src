@@ -54,6 +54,7 @@ suites = [
       'absolute-path-literals.sh',
       'add.sh',
       'add-scanning.sh',
+      'async-sources.sh',
       'bash-profile.sh',
       'binary-cache-build-remote.sh',
       'binary-cache-compression.sh',

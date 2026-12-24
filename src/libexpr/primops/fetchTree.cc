@@ -314,7 +314,9 @@ static void fetchTree(
                 .debugThrow();
     }
 
-    state.checkURI(input.toURLString());
+    auto url = input.toURLString();
+    state.checkURI(url);
+    state.waitForPathsInURL(url);
 
     if (input.getNarHash())
         input.attrs.insert_or_assign("__final", Explicit<bool>(true));
@@ -497,6 +499,7 @@ fetch(EvalState & state, Value * const * args, Value & v, const std::string & wh
         url = state.settings.resolvePseudoUrl(*url);
 
     state.checkURI(*url);
+    state.waitForPathsInURL(*url);
 
     if (name == "")
         name = baseNameOf(*url);

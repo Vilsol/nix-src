@@ -178,6 +178,7 @@ SourcePath EvalState::realisePath(const PosIdx pos, Value & v, std::optional<Sym
             auto rewrites = realiseContext(context);
             path = {path.accessor, CanonPath(rewriteStrings(path.path.abs(), rewrites))};
         }
+        waitForPath(path);
         return resolveSymlinks ? path.resolveSymlinks(*resolveSymlinks) : path;
     } catch (Error & e) {
         e.addTrace(nullptr, "while realising the context of path '%s'", path);
@@ -3039,6 +3040,8 @@ static void addPath(
             }
         }
 
+        state.waitForPath(path);
+
         std::unique_ptr<PathFilter> filter;
         if (filterFun)
             filter = std::make_unique<PathFilter>([&](const std::string & p) {
@@ -3073,7 +3076,8 @@ static void addPath(
                                               name,
                                               method,
                                               filter.get(),
-                                              state.repair)
+                                              state.repair,
+                                              &*state.asyncPathWriter)
                                         : state.store->addToStore(
                                               name,
                                               path3,

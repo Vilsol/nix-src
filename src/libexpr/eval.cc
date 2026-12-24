@@ -5,6 +5,7 @@
 #include "nix/expr/print-options.hh"
 #include "nix/expr/symbol-table.hh"
 #include "nix/expr/value.hh"
+#include "nix/util/forwarding-source-accessor.hh"
 #include "nix/util/exit.hh"
 #include "nix/util/signals.hh"
 #include "nix/util/types.hh"
@@ -294,6 +295,101 @@ size_t EvalState::registerExtension(ExtensionFactory factory)
     return factories->size() - 1;
 }
 
+/**
+ * Waits for store paths that are still being written by an
+ * `AsyncPathWriter` before anything in them is accessed.
+ */
+struct PendingPathsSourceAccessor : ForwardingSourceAccessor
+{
+    ref<Store> store;
+    /* What the writer still has to do may refer to this accessor, so
+       owning it would be a cycle. */
+    std::weak_ptr<AsyncPathWriter> writer;
+
+    PendingPathsSourceAccessor(ref<SourceAccessor> next, ref<Store> store, ref<AsyncPathWriter> writer)
+        : ForwardingSourceAccessor(next)
+        , store(store)
+        , writer(writer.get_ptr())
+    {
+        displayPrefix.clear();
+    }
+
+    const CanonPath & wait(const CanonPath & path)
+    {
+        std::string_view s = path.abs();
+        auto & storeDir = store->storeDir;
+        if (s.size() <= storeDir.size() + StorePath::HashLen || !s.starts_with(storeDir) || s[storeDir.size()] != '/')
+            return path;
+        /* The thread of the writer must not own it even for a moment,
+           or else it might have to destroy it and wait for itself. */
+        if (AsyncPathWriter::inWriterThread)
+            return path;
+        if (auto writer = this->writer.lock(); writer && writer->isBusy()) {
+            s.remove_prefix(storeDir.size() + 1);
+            if (auto storePath = store->maybeParseStorePath(fmt("%s/%s", storeDir, s.substr(0, s.find('/')))))
+                writer->waitForPath(*storePath);
+        }
+        return path;
+    }
+
+    bool pathExists(const CanonPath & path) override
+    {
+        return next->pathExists(wait(path));
+    }
+
+    Stat lstat(const CanonPath & path) override
+    {
+        return next->lstat(wait(path));
+    }
+
+    std::optional<Stat> maybeLstat(const CanonPath & path) override
+    {
+        return next->maybeLstat(wait(path));
+    }
+
+    void readFile(const CanonPath & path, Sink & sink, fun<void(uint64_t)> sizeCallback) override
+    {
+        next->readFile(wait(path), sink, sizeCallback);
+    }
+
+    DirEntries readDirectory(const CanonPath & path) override
+    {
+        return next->readDirectory(wait(path));
+    }
+
+    void readDirectory(
+        const CanonPath & path,
+        std::function<void(SourceAccessor & subdirAccessor, const CanonPath & subdirRelPath)> callback) override
+    {
+        next->readDirectory(wait(path), std::move(callback));
+    }
+
+    std::string readLink(const CanonPath & path) override
+    {
+        return next->readLink(wait(path));
+    }
+
+    std::optional<std::filesystem::path> getPhysicalPath(const CanonPath & path) override
+    {
+        return next->getPhysicalPath(wait(path));
+    }
+
+    std::pair<CanonPath, std::optional<std::string>> getFingerprint(const CanonPath & path) override
+    {
+        return next->getFingerprint(path);
+    }
+
+    std::shared_ptr<const Provenance> getProvenance(const CanonPath & path) override
+    {
+        return next->getProvenance(path);
+    }
+
+    void invalidateCache() override
+    {
+        next->invalidateCache();
+    }
+};
+
 EvalState::EvalState(
     const LookupPath & lookupPathFromArguments,
     ref<Store> store,
@@ -304,6 +400,7 @@ EvalState::EvalState(
     , settings{settings}
     , symbols(StaticEvalSymbols::staticSymbolTable())
     , repair(NoRepair)
+    , asyncPathWriter(AsyncPathWriter::make(store))
     , storeFS(makeMountedSourceAccessor({
           {CanonPath::root, makeEmptySourceAccessor()},
           /* In the pure eval case, we can simply require
@@ -340,6 +437,9 @@ EvalState::EvalState(
                             ? storeFS.cast<SourceAccessor>()
                             : makeUnionSourceAccessor({getFSSourceAccessor(), storeFS}, storeFS.cast<SourceAccessor>());
 
+        /* Paths may be read while they are still being written. */
+        accessor = make_ref<PendingPathsSourceAccessor>(accessor, store, asyncPathWriter);
+
         /* Cache positive lstat/readlink results to speed up resolveSymlinks. */
         accessor = makeCachingSourceAccessor(accessor);
 
@@ -372,7 +472,6 @@ EvalState::EvalState(
     , debugRepl(nullptr)
     , debugStop(false)
     , trylevel(0)
-    , asyncPathWriter(AsyncPathWriter::make(store))
     , importResolutionCache(make_ref<decltype(importResolutionCache)::element_type>())
     , fileEvalCache(make_ref<decltype(fileEvalCache)::element_type>())
     , positionToDocComment(make_ref<decltype(positionToDocComment)::element_type>())
@@ -2972,8 +3071,13 @@ BackedStringView EvalState::coerceToString(
 
 StorePath EvalState::copyPathToStore(NixStringContext & context, const SourcePath & path, PosIdx pos)
 {
+    /* Don't go on for long if a source can't be written. */
+    asyncPathWriter->checkEnsuredPaths();
+
     if (nix::isDerivation(path.path.abs()))
         error<EvalError>("file names are not allowed to end in '%1%'", drvExtension).debugThrow();
+
+    waitForPath(path);
 
     auto dstPath = fetchToStore(
         fetchSettings,
@@ -2983,7 +3087,8 @@ StorePath EvalState::copyPathToStore(NixStringContext & context, const SourcePat
         computeBaseName(path, pos),
         ContentAddressMethod::Raw::NixArchive,
         nullptr,
-        repair);
+        repair,
+        &*asyncPathWriter);
     allowPath(dstPath);
 
     context.insert(NixStringContextElem::Opaque{.path = dstPath});
@@ -3859,6 +3964,26 @@ void EvalState::waitForPath(const SingleDerivedPath & path)
 void EvalState::waitForAllPaths()
 {
     asyncPathWriter->waitForAllPaths();
+}
+
+void EvalState::waitForSources()
+{
+    asyncPathWriter->waitForEnsuredPaths();
+}
+
+void EvalState::waitForPath(const SourcePath & path)
+{
+    if (path.accessor == rootFS)
+        if (auto storePath = store->maybeToStorePath(path.path))
+            waitForPath(storePath->first);
+}
+
+void EvalState::waitForPathsInURL(std::string_view url)
+{
+    /* Local ones may refer to the store through a symlink. */
+    if (url.starts_with("/") || url.find("file:") != url.npos || url.find("path:") != url.npos
+        || url.find(store->storeDir) != url.npos)
+        waitForAllPaths();
 }
 
 } // namespace nix
