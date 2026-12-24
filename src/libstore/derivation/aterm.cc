@@ -4,6 +4,7 @@
 #include "nix/store/derivation/full-inputs.hh"
 #include "nix/store/downstream-placeholder.hh"
 #include "nix/store/store-api.hh"
+#include "nix/util/append-escaped.hh"
 #include "nix/util/types.hh"
 #include "nix/util/util.hh"
 #include "nix/store/common-protocol.hh"
@@ -565,24 +566,7 @@ Full parse(
 static void printString(std::string & res, std::string_view s)
 {
     res += '"';
-    static constexpr auto chunkSize = 1024;
-    std::array<char, 2 * chunkSize + 2> buffer;
-    while (!s.empty()) {
-        auto chunk = s.substr(0, /*n=*/chunkSize);
-        s.remove_prefix(chunk.size());
-        char * buf = buffer.data();
-        char * p = buf;
-        for (auto c : chunk) {
-            auto escape = unescapes.lookup(c);
-            if (escape.has_value()) {
-                *p++ = '\\';
-                *p++ = escape.value();
-            } else {
-                *p++ = c;
-            }
-        }
-        res.append(buf, p - buf);
-    }
+    appendEscaped(res, s, [](char c) { return unescapes.lookup(c).value_or(0); });
     res += '"';
 }
 

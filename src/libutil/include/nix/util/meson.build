@@ -11,6 +11,7 @@ headers = [ config_pub_h ] + files(
   'abstract-setting-to-json.hh',
   'alignment.hh',
   'ansicolor.hh',
+  'append-escaped.hh',
   'archive.hh',
   'args.hh',
   'args/root.hh',
