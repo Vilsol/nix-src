@@ -179,27 +179,7 @@ struct AsyncPathWriterImpl : AsyncPathWriter
 
         store->addTempRoots(allPaths);
 
-        StorePathSet valid;
-        if (!allPaths.empty()) {
-            asio::io_context ctx;
-            std::exception_ptr ex;
-            asio::co_spawn(
-                ctx,
-                store->queryPathInfos(
-                    allPaths,
-                    [&](std::vector<std::pair<StorePath, std::shared_ptr<const ValidPathInfo>>> infos) {
-                        for (auto & [path, info] : infos)
-                            if (info)
-                                valid.insert(path);
-                    }),
-                [&](std::exception_ptr e) {
-                    if (e)
-                        ex = e;
-                });
-            ctx.run();
-            if (ex)
-                std::rethrow_exception(ex);
-        }
+        auto valid = store->queryValidPaths(allPaths);
 
         /* Send the remaining paths in spans that a daemon adds with one
            call, see `WorkerProto::addMultipleBatchBytes`. Items are in

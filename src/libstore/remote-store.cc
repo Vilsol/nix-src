@@ -211,7 +211,17 @@ bool RemoteStore::isValidPathUncached(const StorePath & path)
 StorePathSet RemoteStore::queryValidPaths(const StorePathSet & paths, SubstituteFlag maybeSubstitute)
 {
     auto conn(getConnection());
-    return conn->queryValidPaths(*this, &conn.daemonException, paths, maybeSubstitute);
+    auto valid = conn->queryValidPaths(*this, &conn.daemonException, paths, maybeSubstitute);
+
+    /* Forget those that didn't exist when we asked before. */
+    if (pathInfoCache) {
+        auto cache(pathInfoCache->lock());
+        for (auto & path : valid)
+            if (auto info = cache->get(path); info && !info->didExist())
+                cache->erase(path);
+    }
+
+    return valid;
 }
 
 StorePathSet RemoteStore::queryAllValidPaths()
