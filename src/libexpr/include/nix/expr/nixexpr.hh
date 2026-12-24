@@ -102,7 +102,15 @@ struct Expr
 
     NIX_COUNTER(nrExprs);
 
-    Expr()
+    /**
+     * Identifies the types of expressions that are common and simple enough to handle them without a virtual call.
+     */
+    enum class Kind : uint8_t { Var, Lambda, Other };
+
+    const Kind kind;
+
+    Expr(Kind kind = Kind::Other)
+        : kind(kind)
     {
         nrExprs++;
     }
@@ -260,9 +268,11 @@ struct ExprVar : Expr
     Displacement displ = 0;
 
     ExprVar(Symbol name)
-        : name(name) {};
+        : Expr(Kind::Var)
+        , name(name) {};
     ExprVar(const PosIdx & pos, Symbol name)
-        : pos(pos)
+        : Expr(Kind::Var)
+        , pos(pos)
         , name(name) {};
     Value & evalRef(EvalState & state, Env & env, Value & v) override;
     Value * maybeThunk(EvalState & state, Env & env) override;
@@ -578,7 +588,8 @@ public:
         Symbol arg,
         const Formals & formals,
         Expr * body)
-        : pos(pos)
+        : Expr(Kind::Lambda)
+        , pos(pos)
         , arg(arg)
         , hasFormals(true)
         , ellipsis(formals.ellipsis)
@@ -598,7 +609,8 @@ public:
     };
 
     ExprLambda(PosIdx pos, Symbol arg, Expr * body)
-        : pos(pos)
+        : Expr(Kind::Lambda)
+        , pos(pos)
         , arg(arg)
         , hasFormals(false)
         , ellipsis(false)

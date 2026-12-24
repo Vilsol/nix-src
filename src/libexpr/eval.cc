@@ -1154,6 +1154,44 @@ void Value::mkPath(const SourcePath & path, EvalMemory & mem)
     }
 }
 
+/**
+ * If `e` is a variable that doesn't come from a `with`, return its value, which is null if it isn't initialised yet.
+ */
+[[gnu::always_inline]] static inline Value * lookupLexicalVar(Env & env, Expr & e)
+{
+    if (e.kind != Expr::Kind::Var)
+        return nullptr;
+    auto & var = static_cast<ExprVar &>(e);
+    if (var.fromWith)
+        return nullptr;
+    Env * env2 = &env;
+    for (auto l = var.level; l; --l)
+        env2 = env2->up;
+    return env2->values[var.displ];
+}
+
+/* The functions below do the same as the methods of `Expr`, but without a virtual call if possible. */
+
+template<typename... ErrorCtx>
+[[gnu::always_inline]] static inline Value &
+evalOperand(EvalState & state, Env & env, Expr & e, Value & v, const ErrorCtx &... errorCtx)
+{
+    if (auto v2 = lookupLexicalVar(env, e); v2 && v2->isForced())
+        return *v2;
+    return e.evalRef(state, env, v, errorCtx...);
+}
+
+NIX_COUNTER(nrAvoided);
+
+[[gnu::always_inline]] static inline Value * delay(EvalState & state, Env & env, Expr & e)
+{
+    if (auto v = lookupLexicalVar(env, e)) {
+        nrAvoided++;
+        return v;
+    }
+    return e.maybeThunk(state, env);
+}
+
 ListBuilder::ListBuilder(EvalMemory & mem, size_t size)
     : size(size)
     , elems(size <= 2 ? inlineElems : (Value **) mem.allocBytes<Value *>(size))
@@ -1452,7 +1490,7 @@ inline bool EvalState::evalBool(Env & env, Expr * e, std::string_view errorCtx)
     PosIdx pos = e->getPos();
     try {
         Value vTmp;
-        auto & v = e->evalRef(*this, env, vTmp);
+        auto & v = evalOperand(*this, env, *e, vTmp);
         if (!v.isBool())
             throwNotBool(*this, v, env, *e, pos);
         return v.boolean();
@@ -1466,7 +1504,7 @@ inline Value & EvalState::evalAttrs(Env & env, Expr * e, Value & vTmp, std::stri
 {
     PosIdx pos = e->getPos();
     try {
-        auto & v = e->evalRef(*this, env, vTmp);
+        auto & v = evalOperand(*this, env, *e, vTmp);
         if (!v.isAttrs())
             error<TypeError>(
                 "expected a set but found %1%: %2%", showType(v), ValuePrinter(*this, v, errorPrintOptions))
@@ -1551,7 +1589,7 @@ Env * ExprAttrs::buildInheritFromEnv(EvalState & state, Env & up)
 
     Displacement displ = 0;
     for (auto from : *inheritFromExprs)
-        inheritEnv.values[displ++] = from->maybeThunk(state, up);
+        inheritEnv.values[displ++] = delay(state, up, *from);
 
     return &inheritEnv;
 }
@@ -1592,7 +1630,7 @@ void ExprAttrs::eval(EvalState & state, Env & env, Value & v)
             if (hasOverrides && def.kind != AttrDef::Kind::Inherited) {
                 vAttr = allocThunk(state, *def.chooseByKind(&env2, &env, inheritEnv), def.e);
             } else
-                vAttr = def.e->maybeThunk(state, *def.chooseByKind(&env2, &env, inheritEnv));
+                vAttr = delay(state, *def.chooseByKind(&env2, &env, inheritEnv), *def.e);
             env2.values[displ++] = vAttr;
         }
 
@@ -1683,11 +1721,11 @@ void ExprAttrs::eval(EvalState & state, Env & env, Value & v)
     else {
         Env * inheritEnv = inheritFromExprs ? buildInheritFromEnv(state, env) : nullptr;
         for (auto & def : defs)
-            bindings.insert(def.name, def.e->maybeThunk(state, *def.chooseByKind(&env, &env, inheritEnv)), def.pos);
+            bindings.insert(def.name, delay(state, *def.chooseByKind(&env, &env, inheritEnv), *def.e), def.pos);
     }
 
     for (auto & d : dynamics) {
-        bindings.insert(d.name, d.def->valueExpr->maybeThunk(state, *dynamicEnv), d.def->pos);
+        bindings.insert(d.name, delay(state, *dynamicEnv, *d.def->valueExpr), d.def->pos);
         sort = true;
     }
 
@@ -1715,7 +1753,7 @@ void ExprLet::eval(EvalState & state, Env & env, Value & v)
        environment. */
     Displacement displ = 0;
     for (auto & def : attrs->defs)
-        env2.values[displ++] = def.e->maybeThunk(state, *def.chooseByKind(&env2, &env, inheritEnv));
+        env2.values[displ++] = delay(state, *def.chooseByKind(&env2, &env, inheritEnv), *def.e);
 
     if (state.debugRepl) {
         auto dts = makeDebugTraceStacker(state, *this, env2, getPos(), "while evaluating a '%1%' expression", "let");
@@ -1729,7 +1767,7 @@ void ExprList::eval(EvalState & state, Env & env, Value & v)
 {
     auto list = state.buildList(elems.size());
     for (const auto & [n, v2] : enumerate(list))
-        v2 = elems[n]->maybeThunk(state, env);
+        v2 = delay(state, env, *elems[n]);
     v.mkList(list);
 }
 
@@ -1868,7 +1906,7 @@ Value & ExprSelect::evalRef(EvalState & state, Env & env, Value & v)
     PosIdx attrPos;
     const AttrName * unresolvedOrEnd = attrPathStart;
     // cursor, result if successful
-    Value * vAttrs = &e->evalRef(state, env, vTmp, "while selecting an attribute");
+    Value * vAttrs = &evalOperand(state, env, *e, vTmp, "while selecting an attribute");
 
     std::exception_ptr error;
 
@@ -1882,7 +1920,7 @@ Value & ExprSelect::evalRef(EvalState & state, Env & env, Value & v)
             if (def) {
                 state.forceValue(*vAttrs, pos);
                 if (!vAttrs->isAttrs() || !(j = vAttrs->attrs()->get(name))) {
-                    return def->evalRef(state, env, v);
+                    return evalOperand(state, env, *def, v);
                 }
             } else {
                 state.forceAttrs(*vAttrs, pos, "while selecting an attribute");
@@ -1928,7 +1966,7 @@ Symbol ExprSelect::evalExceptFinalSelect(EvalState & state, Env & env, Value & a
 void ExprOpHasAttr::eval(EvalState & state, Env & env, Value & v)
 {
     Value vTmp;
-    Value * vAttrs = &e->evalRef(state, env, vTmp, "in the argument of '?'");
+    Value * vAttrs = &evalOperand(state, env, *e, vTmp, "in the argument of '?'");
 
     for (auto & i : attrPath) {
         state.forceValue(*vAttrs, getPos());
@@ -2160,7 +2198,7 @@ void EvalState::callFunction(Value & fun, std::span<Value * const> args, Value &
                     if (!j) {
                         if (!i.def)
                             throwMissingArgument(*this, lambda, *vCur.lambda().env, i.name, pos);
-                        env2.values[displ++] = i.def->maybeThunk(*this, env2);
+                        env2.values[displ++] = delay(*this, env2, *i.def);
                     } else {
                         attrsUsed++;
                         env2.values[displ++] = j->value;
@@ -2279,7 +2317,7 @@ void ExprCall::eval(EvalState & state, Env & env, Value & v)
         state.debugRepl ? makeDebugTraceStacker(state, *this, env, getPos(), "while calling a function") : nullptr;
 
     Value vTmp;
-    auto & vFun = fun->evalRef(state, env, vTmp);
+    auto & vFun = evalOperand(state, env, *fun, vTmp);
 
     // Empirical arity of Nixpkgs lambdas by regex e.g. ([a-zA-Z]+:(\s|(/\*.*\/)|(#.*\n))*){5}
     // 2: over 4000
@@ -2289,7 +2327,7 @@ void ExprCall::eval(EvalState & state, Env & env, Value & v)
     // This excluded attrset lambdas (`{...}:`). Contributions of mixed lambdas appears insignificant at ~150 total.
     SmallValueVector<4> vArgs(args->size());
     for (size_t i = 0; i < args->size(); ++i)
-        vArgs[i] = (*args)[i]->maybeThunk(state, env);
+        vArgs[i] = delay(state, env, *(*args)[i]);
 
     state.callFunction(vFun, vArgs, v, pos);
 }
@@ -2359,7 +2397,7 @@ void ExprWith::eval(EvalState & state, Env & env, Value & v)
 {
     Env & env2(state.mem.allocEnv(1));
     env2.up = &env;
-    env2.values[0] = attrs->maybeThunk(state, env);
+    env2.values[0] = delay(state, env, *attrs);
 
     [[gnu::musttail]] return body->eval(state, env2, v);
 }
@@ -2418,18 +2456,18 @@ static bool eqOperands(EvalState & state, Value & v1, Value & v2, const PosIdx p
 void ExprOpEq::eval(EvalState & state, Env & env, Value & v)
 {
     Value vTmp1;
-    auto & v1 = e1->evalRef(state, env, vTmp1, "in the left operand of '=='");
+    auto & v1 = evalOperand(state, env, *e1, vTmp1, "in the left operand of '=='");
     Value vTmp2;
-    auto & v2 = e2->evalRef(state, env, vTmp2, "in the right operand of '=='");
+    auto & v2 = evalOperand(state, env, *e2, vTmp2, "in the right operand of '=='");
     v.mkBool(eqOperands(state, v1, v2, pos, "while testing two values for equality"));
 }
 
 void ExprOpNEq::eval(EvalState & state, Env & env, Value & v)
 {
     Value vTmp1;
-    auto & v1 = e1->evalRef(state, env, vTmp1, "in the left operand of '!='");
+    auto & v1 = evalOperand(state, env, *e1, vTmp1, "in the left operand of '!='");
     Value vTmp2;
-    auto & v2 = e2->evalRef(state, env, vTmp2, "in the right operand of '!='");
+    auto & v2 = evalOperand(state, env, *e2, vTmp2, "in the right operand of '!='");
     v.mkBool(!eqOperands(state, v1, v2, pos, "while testing two values for inequality"));
 }
 
@@ -2480,9 +2518,9 @@ void ExprOpUpdate::eval(EvalState & state, Env & env, Value & v)
 void ExprOpConcatLists::eval(EvalState & state, Env & env, Value & v)
 {
     Value vTmp1;
-    auto & v1 = e1->evalRef(state, env, vTmp1, "in the left operand of '++'");
+    auto & v1 = evalOperand(state, env, *e1, vTmp1, "in the left operand of '++'");
     Value vTmp2;
-    auto & v2 = e2->evalRef(state, env, vTmp2, "in the right operand of '++'");
+    auto & v2 = evalOperand(state, env, *e2, vTmp2, "in the right operand of '++'");
     Value * lists[2] = {&v1, &v2};
     state.concatLists(v, lists, pos, "while evaluating one of the elements to concatenate");
 }
