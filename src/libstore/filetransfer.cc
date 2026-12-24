@@ -450,12 +450,15 @@ struct curlFileTransfer : public FileTransfer
         {
             HintFmt fmt("%s of '%s' was interrupted", Uncolored(request.noun()), request.displayUri());
 
-            /* Technically, we don't really have per-transfer cancellation currently,
-               but it's nice to distinguish between the two in the future. */
             if (getInterrupted())
                 fail(nix::Interrupted(std::move(fmt)));
             else
                 fail(nix::Cancelled(std::move(fmt)));
+        }
+
+        bool isCancelled() const
+        {
+            return request.cancelled && *request.cancelled;
         }
 
         LambdaSink finalSink;
@@ -1088,7 +1091,6 @@ struct curlFileTransfer : public FileTransfer
                 if (errorSink)
                     response = std::move(errorSink->s);
 
-                /* TODO: Also support per-transfer cancellations. */
                 if (code == CURLE_ABORTED_BY_CALLBACK && getInterrupted()) {
                     failInterruptedOrCancelled();
                     return;
@@ -1398,6 +1400,9 @@ struct curlFileTransfer : public FileTransfer
         while (!quit) {
             checkInterrupt();
 
+            /* This fails them, see `~TransferItem()`. */
+            std::erase_if(items, [](const auto & item) { return item.second->isCancelled(); });
+
             /* Let curl do its thing. */
             int running;
             CURLMcode mc = curl_multi_perform(curlm.get(), &running);
@@ -1469,6 +1474,10 @@ struct curlFileTransfer : public FileTransfer
             }
 
             for (auto & item : incoming) {
+                if (item->isCancelled()) {
+                    item.reset();
+                    continue;
+                }
                 debug("starting %s of '%s'", Uncolored(item->request.noun()), item->request.displayUri());
                 item->init();
                 curl_multi_add_handle(curlm.get(), item->req);
@@ -1610,6 +1619,23 @@ curlFileTransfer::~curlFileTransfer()
 ref<curlFileTransfer> makeCurlFileTransfer(const FileTransferSettings & settings = fileTransferSettings)
 {
     return make_ref<curlFileTransfer>(settings);
+}
+
+static thread_local PushCancelFlag::Flag curCancelFlag;
+
+PushCancelFlag::PushCancelFlag(Flag flag)
+    : prevFlag(std::exchange(curCancelFlag, std::move(flag)))
+{
+}
+
+PushCancelFlag::~PushCancelFlag()
+{
+    curCancelFlag = prevFlag;
+}
+
+PushCancelFlag::Flag PushCancelFlag::getCurrent()
+{
+    return curCancelFlag;
 }
 
 static auto * const _fileTransfer = new Sync<std::shared_ptr<curlFileTransfer>>;

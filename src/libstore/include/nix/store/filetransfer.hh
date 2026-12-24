@@ -1,6 +1,7 @@
 #pragma once
 ///@file
 
+#include <atomic>
 #include <optional>
 #include <cstdint>
 #include <string>
@@ -248,6 +249,24 @@ enum class PauseTransfer : bool {
     Yes = true,
 };
 
+/**
+ * Makes it possible to cancel transfers that are started indirectly,
+ * e.g. by `Store::queryPathInfo()`. Like `PushActivity`, it applies to
+ * the requests that the current thread makes while this object exists.
+ */
+struct PushCancelFlag
+{
+    using Flag = std::shared_ptr<const std::atomic<bool>>;
+
+    const Flag prevFlag;
+
+    PushCancelFlag(Flag flag);
+
+    ~PushCancelFlag();
+
+    static Flag getCurrent();
+};
+
 struct FileTransferRequest
 {
     VerbatimURL uri;
@@ -256,6 +275,11 @@ struct FileTransferRequest
     HttpMethod method = HttpMethod::Get;
     ActivityId parentAct;
     bool decompress = true;
+
+    /**
+     * If this becomes true, the transfer soon fails with `Cancelled`.
+     */
+    PushCancelFlag::Flag cancelled;
 
     /**
      * Per-request retry overrides. When set, these take precedence over the
@@ -321,6 +345,7 @@ struct FileTransferRequest
     FileTransferRequest(VerbatimURL uri)
         : uri(std::move(uri))
         , parentAct(getCurActivity())
+        , cancelled(PushCancelFlag::getCurrent())
     {
     }
 
