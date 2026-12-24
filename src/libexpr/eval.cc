@@ -1451,8 +1451,8 @@ inline bool EvalState::evalBool(Env & env, Expr * e, std::string_view errorCtx)
 {
     PosIdx pos = e->getPos();
     try {
-        Value v;
-        e->eval(*this, env, v);
+        Value vTmp;
+        auto & v = e->evalRef(*this, env, vTmp);
         if (!v.isBool())
             throwNotBool(*this, v, env, *e, pos);
         return v.boolean();
@@ -1462,16 +1462,17 @@ inline bool EvalState::evalBool(Env & env, Expr * e, std::string_view errorCtx)
     }
 }
 
-inline void EvalState::evalAttrs(Env & env, Expr * e, Value & v, std::string_view errorCtx)
+inline Value & EvalState::evalAttrs(Env & env, Expr * e, Value & vTmp, std::string_view errorCtx)
 {
     PosIdx pos = e->getPos();
     try {
-        e->eval(*this, env, v);
+        auto & v = e->evalRef(*this, env, vTmp);
         if (!v.isAttrs())
             error<TypeError>(
                 "expected a set but found %1%: %2%", showType(v), ValuePrinter(*this, v, errorPrintOptions))
                 .withFrame(env, *e)
                 .debugThrow();
+        return v;
     } catch (Error & e) {
         e.addTrace(positions[pos], errorCtx);
         throw;
@@ -1493,9 +1494,24 @@ void Expr::eval(EvalState & state, Env & env, Value & v)
     unreachable();
 }
 
+Value & Expr::evalRef(EvalState & state, Env & env, Value & v, std::string_view errorCtx)
+{
+    try {
+        return evalRef(state, env, v);
+    } catch (Error & e) {
+        addEvalTrace(state, e, getPos(), errorCtx);
+        throw;
+    }
+}
+
 void ExprInt::eval(EvalState & state, Env & env, Value & v)
 {
     v = this->v;
+}
+
+Value & ExprInt::evalRef(EvalState & state, Env & env, Value & v)
+{
+    return this->v;
 }
 
 void ExprFloat::eval(EvalState & state, Env & env, Value & v)
@@ -1503,14 +1519,29 @@ void ExprFloat::eval(EvalState & state, Env & env, Value & v)
     v = this->v;
 }
 
+Value & ExprFloat::evalRef(EvalState & state, Env & env, Value & v)
+{
+    return this->v;
+}
+
 void ExprString::eval(EvalState & state, Env & env, Value & v)
 {
     v = this->v;
 }
 
+Value & ExprString::evalRef(EvalState & state, Env & env, Value & v)
+{
+    return this->v;
+}
+
 void ExprPath::eval(EvalState & state, Env & env, Value & v)
 {
     v = this->v;
+}
+
+Value & ExprPath::evalRef(EvalState & state, Env & env, Value & v)
+{
+    return this->v;
 }
 
 Env * ExprAttrs::buildInheritFromEnv(EvalState & state, Env & up)
@@ -1710,11 +1741,16 @@ Value * ExprList::maybeThunk(EvalState & state, Env & env)
     return Expr::maybeThunk(state, env);
 }
 
-void ExprVar::eval(EvalState & state, Env & env, Value & v)
+Value & ExprVar::evalRef(EvalState & state, Env & env, Value & v)
 {
     Value * v2 = state.lookupVar(&env, *this, false);
     state.forceValue(*v2, pos);
-    v = *v2;
+    return *v2;
+}
+
+void ExprVar::eval(EvalState & state, Env & env, Value & v)
+{
+    v = evalRef(state, env, v);
 }
 
 static std::string showAttrSelectionPath(EvalState & state, Env & env, std::span<const AttrName> attrPath)
@@ -1814,6 +1850,13 @@ static void rethrowWithAttrTrace(
 
 void ExprSelect::eval(EvalState & state, Env & env, Value & v)
 {
+    auto & result = evalRef(state, env, v);
+    if (&result != &v)
+        v = result;
+}
+
+Value & ExprSelect::evalRef(EvalState & state, Env & env, Value & v)
+{
     /* A chain of attribute selections through thunks (e.g. overlays
        doing `x = prev.x`) recurses through here without any function
        calls, so count selections towards `max-call-depth` to get an
@@ -1825,9 +1868,7 @@ void ExprSelect::eval(EvalState & state, Env & env, Value & v)
     PosIdx attrPos;
     const AttrName * unresolvedOrEnd = attrPathStart;
     // cursor, result if successful
-    Value * vAttrs = &vTmp;
-
-    e->eval(state, env, vTmp, "while selecting an attribute");
+    Value * vAttrs = &e->evalRef(state, env, vTmp, "while selecting an attribute");
 
     std::exception_ptr error;
 
@@ -1841,8 +1882,7 @@ void ExprSelect::eval(EvalState & state, Env & env, Value & v)
             if (def) {
                 state.forceValue(*vAttrs, pos);
                 if (!vAttrs->isAttrs() || !(j = vAttrs->attrs()->get(name))) {
-                    def->eval(state, env, v);
-                    return;
+                    return def->evalRef(state, env, v);
                 }
             } else {
                 state.forceAttrs(*vAttrs, pos, "while selecting an attribute");
@@ -1866,7 +1906,7 @@ void ExprSelect::eval(EvalState & state, Env & env, Value & v)
         rethrowWithAttrTrace(
             state, env, *this, error, attrPos, std::span<const AttrName>(attrPathStart, unresolvedOrEnd));
 
-    v = *vAttrs;
+    return *vAttrs;
 }
 
 Symbol ExprSelect::evalExceptFinalSelect(EvalState & state, Env & env, Value & attrs)
@@ -1888,9 +1928,7 @@ Symbol ExprSelect::evalExceptFinalSelect(EvalState & state, Env & env, Value & a
 void ExprOpHasAttr::eval(EvalState & state, Env & env, Value & v)
 {
     Value vTmp;
-    Value * vAttrs = &vTmp;
-
-    e->eval(state, env, vTmp, "in the argument of '?'");
+    Value * vAttrs = &e->evalRef(state, env, vTmp, "in the argument of '?'");
 
     for (auto & i : attrPath) {
         state.forceValue(*vAttrs, getPos());
@@ -2240,8 +2278,8 @@ void ExprCall::eval(EvalState & state, Env & env, Value & v)
     auto dts =
         state.debugRepl ? makeDebugTraceStacker(state, *this, env, getPos(), "while calling a function") : nullptr;
 
-    Value vFun;
-    fun->eval(state, env, vFun);
+    Value vTmp;
+    auto & vFun = fun->evalRef(state, env, vTmp);
 
     // Empirical arity of Nixpkgs lambdas by regex e.g. ([a-zA-Z]+:(\s|(/\*.*\/)|(#.*\n))*){5}
     // 2: over 4000
@@ -2363,22 +2401,36 @@ void ExprOpNot::eval(EvalState & state, Env & env, Value & v)
     v.mkBool(!state.evalBool(env, e, "in the argument of '!'"));
 }
 
+/**
+ * Compare two operands returned by `Expr::evalRef()`.
+ */
+static bool eqOperands(EvalState & state, Value & v1, Value & v2, const PosIdx pos, std::string_view errorCtx)
+{
+    if (&v1 == &v2) [[unlikely]] {
+        /* This is e.g. `x == x`. `eqValues()` treats a value as equal to itself even if it's a function, but the
+           language doesn't, so give it a copy. */
+        Value copy = v2;
+        return state.eqValues(v1, copy, pos, errorCtx);
+    }
+    return state.eqValues(v1, v2, pos, errorCtx);
+}
+
 void ExprOpEq::eval(EvalState & state, Env & env, Value & v)
 {
-    Value v1;
-    e1->eval(state, env, v1, "in the left operand of '=='");
-    Value v2;
-    e2->eval(state, env, v2, "in the right operand of '=='");
-    v.mkBool(state.eqValues(v1, v2, pos, "while testing two values for equality"));
+    Value vTmp1;
+    auto & v1 = e1->evalRef(state, env, vTmp1, "in the left operand of '=='");
+    Value vTmp2;
+    auto & v2 = e2->evalRef(state, env, vTmp2, "in the right operand of '=='");
+    v.mkBool(eqOperands(state, v1, v2, pos, "while testing two values for equality"));
 }
 
 void ExprOpNEq::eval(EvalState & state, Env & env, Value & v)
 {
-    Value v1;
-    e1->eval(state, env, v1, "in the left operand of '!='");
-    Value v2;
-    e2->eval(state, env, v2, "in the right operand of '!='");
-    v.mkBool(!state.eqValues(v1, v2, pos, "while testing two values for inequality"));
+    Value vTmp1;
+    auto & v1 = e1->evalRef(state, env, vTmp1, "in the left operand of '!='");
+    Value vTmp2;
+    auto & v2 = e2->evalRef(state, env, vTmp2, "in the right operand of '!='");
+    v.mkBool(!eqOperands(state, v1, v2, pos, "while testing two values for inequality"));
 }
 
 void ExprOpAnd::eval(EvalState & state, Env & env, Value & v)
@@ -2404,9 +2456,9 @@ void ExprOpImpl::eval(EvalState & state, Env & env, Value & v)
 
 void ExprOpUpdate::eval(EvalState & state, Env & env, Value & v)
 {
-    Value v1, v2;
-    state.evalAttrs(env, e1, v1, "in the left operand of '//'");
-    state.evalAttrs(env, e2, v2, "in the right operand of '//'");
+    Value vTmp1, vTmp2;
+    auto & v1 = state.evalAttrs(env, e1, vTmp1, "in the left operand of '//'");
+    auto & v2 = state.evalAttrs(env, e2, vTmp2, "in the right operand of '//'");
 
     state.nrOpUpdates++;
 
@@ -2427,10 +2479,10 @@ void ExprOpUpdate::eval(EvalState & state, Env & env, Value & v)
 
 void ExprOpConcatLists::eval(EvalState & state, Env & env, Value & v)
 {
-    Value v1;
-    e1->eval(state, env, v1, "in the left operand of '++'");
-    Value v2;
-    e2->eval(state, env, v2, "in the right operand of '++'");
+    Value vTmp1;
+    auto & v1 = e1->evalRef(state, env, vTmp1, "in the left operand of '++'");
+    Value vTmp2;
+    auto & v2 = e2->evalRef(state, env, vTmp2, "in the right operand of '++'");
     Value * lists[2] = {&v1, &v2};
     state.concatLists(v, lists, pos, "while evaluating one of the elements to concatenate");
 }

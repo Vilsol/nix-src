@@ -118,6 +118,19 @@ struct Expr
     void eval(EvalState & state, Env & env, Value & v, std::string_view errorCtx);
 
     /**
+     * Like `eval()`, but if the result is already stored elsewhere (e.g. because this is a variable) return a
+     * reference to that instead of copying it to `v`. The caller must not modify it.
+     */
+    virtual Value & evalRef(EvalState & state, Env & env, Value & v)
+    {
+        eval(state, env, v);
+        return v;
+    }
+
+    /** Wrapper around the above that adds errorCtx to any thrown errors. */
+    Value & evalRef(EvalState & state, Env & env, Value & v, std::string_view errorCtx);
+
+    /**
      * Create a thunk for the delayed computation of the given expression
      * in the given environment. But if the expression is a variable,
      * then look it up right away, and if it is a literal or a lambda,
@@ -158,6 +171,7 @@ struct ExprInt : Expr
         v.mkInt(n);
     };
 
+    Value & evalRef(EvalState & state, Env & env, Value & v) override;
     Value * maybeThunk(EvalState & state, Env & env) override;
     COMMON_METHODS
 };
@@ -171,6 +185,7 @@ struct ExprFloat : Expr
         v.mkFloat(nf);
     };
 
+    Value & evalRef(EvalState & state, Env & env, Value & v) override;
     Value * maybeThunk(EvalState & state, Env & env) override;
     COMMON_METHODS
 };
@@ -197,6 +212,7 @@ struct ExprString : Expr
         v.mkStringNoCopy(StringData::make(*alloc.resource(), sv));
     };
 
+    Value & evalRef(EvalState & state, Env & env, Value & v) override;
     Value * maybeThunk(EvalState & state, Env & env) override;
     COMMON_METHODS
 };
@@ -214,6 +230,7 @@ struct ExprPath : Expr
         v.mkPath(&accessor, StringData::make(*alloc.resource(), sv));
     }
 
+    Value & evalRef(EvalState & state, Env & env, Value & v) override;
     Value * maybeThunk(EvalState & state, Env & env) override;
     COMMON_METHODS
 };
@@ -247,6 +264,7 @@ struct ExprVar : Expr
     ExprVar(const PosIdx & pos, Symbol name)
         : pos(pos)
         , name(name) {};
+    Value & evalRef(EvalState & state, Env & env, Value & v) override;
     Value * maybeThunk(EvalState & state, Env & env) override;
 
     PosIdx getPos() const override
@@ -331,6 +349,7 @@ struct ExprSelect : Expr
      */
     Symbol evalExceptFinalSelect(EvalState & state, Env & env, Value & attrs);
 
+    Value & evalRef(EvalState & state, Env & env, Value & v) override;
     COMMON_METHODS
 };
 
