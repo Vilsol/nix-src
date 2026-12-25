@@ -1,3 +1,29 @@
+> [!NOTE]
+> This is an **unofficial fork** of [Determinate Nix](https://github.com/DeterminateSystems/nix-src) 3.26.0 that evaluates faster. It is not
+> affiliated with Determinate Systems. Please report problems with it here, not there.
+>
+> Evaluating one NixOS desktop configuration, 8 threads, Ryzen 5 7600X, warm caches:
+>
+> | | Time (median) | Instructions |
+> |---|---|---|
+> | Determinate Nix 3.26.0 | 6.4 s | 147 billion |
+> | This fork | 4.0 s | 76 billion |
+> | This fork, built with a recorded compiler profile | 3.6-3.9 s | 64 billion |
+>
+> It needs about 20% less memory for that. Set `eval-cores = 8` (or 0 for all), the default is one thread.
+>
+> **What is different:** derivations are written without intermediate steps and repeated ones are recognised, attribute sets share more, the
+> parser, JSON and regular expressions are faster, sources are added to the store in the background, binary caches are asked at the same time,
+> and threads that wait for each other in a circle are reported instead of hanging. See the commits for details and measurements.
+>
+> **Tested:** 66,000 derivations of Nixpkgs and a NixOS configuration are the same as with 3.26.0, as are values and errors of some 10,000 random
+> programs. Unit and functional tests pass. Not tested: macOS, S3 stores.
+>
+> **Known differences:** errors about sources that can't be written come later. Calls through `mapAttrs` nest less deeply, which changes some
+> error traces and when `max-call-depth` is reached. Debug and trace output of internal steps can differ.
+>
+> The changes were written with the help of AI (see `Assisted-by` in the commits).
+
 <p align="center">
   <a href="https://determinate.systems" target="_blank"><img src="https://raw.githubusercontent.com/determinatesystems/.github/main/.github/banner.jpg"></a>
 </p>
