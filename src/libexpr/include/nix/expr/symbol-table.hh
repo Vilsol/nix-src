@@ -108,9 +108,9 @@ class SymbolStr
         std::size_t hash;
         ContiguousArena & arena;
 
-        Key(std::string_view s, ContiguousArena & arena)
+        Key(std::string_view s, std::size_t hash, ContiguousArena & arena)
             : s(s)
-            , hash(HashType{}(s))
+            , hash(hash)
             , arena(arena)
         {
         }
@@ -263,6 +263,13 @@ private:
      * SymbolValue in the arena.
      */
     boost::concurrent_flat_set<SymbolStr, SymbolStr::Hash, SymbolStr::Equal> symbols;
+
+    static inline std::atomic<uint64_t> nextGeneration = 1;
+
+    /**
+     * Distinguishes this symbol table from all others of the process, including destroyed ones.
+     */
+    const uint64_t generation = nextGeneration++;
 
 public:
     SymbolTable(const StaticSymbolTable & staticSymtab)

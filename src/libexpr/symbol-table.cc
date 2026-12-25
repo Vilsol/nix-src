@@ -34,15 +34,43 @@ size_t ContiguousArena::allocate(size_t bytes)
 
 Symbol SymbolTable::create(std::string_view s)
 {
+    /* The same names are looked up over and over again. This direct-mapped cache finds most of them without the locks
+       and the cache misses of the shared table. */
+    struct Entry
+    {
+        Symbol symbol;
+        /* The part of the hash that the index does not imply, which rules out nearly all other strings. */
+        uint32_t tag = 0;
+    };
+
+    static thread_local struct
+    {
+        uint64_t generation = 0;
+        std::array<Entry, 4096> entries;
+    } cache;
+
+    if (cache.generation != generation) [[unlikely]] {
+        cache.entries.fill({});
+        cache.generation = generation;
+    }
+
+    auto hash = SymbolStr::Key::HashType{}(s);
+    auto & entry = cache.entries[hash % cache.entries.size()];
+    uint32_t tag = hash >> 32;
+
+    if (entry.tag == tag && entry.symbol && (*this)[entry.symbol] == s)
+        return entry.symbol;
+
     uint32_t idx;
 
     auto visit = [&](const SymbolStr & sym) { idx = ((const char *) sym.s) - arena.data; };
 
     /* `cvisit` rather than `visit`, since we only read the element: that way, threads looking up the same symbol don't
        lock each other out. */
-    symbols.insert_and_cvisit(SymbolStr::Key{s, arena}, visit, visit);
+    symbols.insert_and_cvisit(SymbolStr::Key{s, hash, arena}, visit, visit);
 
-    return Symbol(idx);
+    entry = {Symbol(idx), tag};
+    return entry.symbol;
 }
 
 SymbolStr::SymbolStr(const SymbolStr::Key & key)
