@@ -8,7 +8,23 @@ namespace nix::lexer::internal {
 
 void initLoc(Parser::location_type * loc);
 
-void adjustLoc(yyscan_t yyscanner, Parser::location_type * loc, const char * s, size_t len);
+/**
+ * Record that the token at `loc` comes directly after a doc comment.
+ */
+void addDocComment(LexerState & lexerState, const Parser::location_type & loc);
+
+/* Called for every token. */
+inline void adjustLoc(LexerState & lexerState, Parser::location_type * loc, size_t len)
+{
+    lexerState.stashedLoc = *loc;
+
+    if (lexerState.docCommentDistance == 1) [[unlikely]]
+        addDocComment(lexerState, *loc);
+    lexerState.docCommentDistance++;
+
+    loc->beginOffset = loc->endOffset;
+    loc->endOffset += len;
+}
 
 /**
  * Puts the lexer in REPL bindings mode before the first token. This causes

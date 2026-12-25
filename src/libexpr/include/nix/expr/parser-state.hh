@@ -30,21 +30,6 @@ struct ParserLocation
 {
     int beginOffset;
     int endOffset;
-
-    // backup to recover from yyless(0)
-    int stashedBeginOffset, stashedEndOffset;
-
-    void stash()
-    {
-        stashedBeginOffset = beginOffset;
-        stashedEndOffset = endOffset;
-    }
-
-    void unstash()
-    {
-        beginOffset = stashedBeginOffset;
-        endOffset = stashedEndOffset;
-    }
 };
 
 /**
@@ -134,10 +119,13 @@ struct LexerState
 
     /**
      * The location of the last doc comment.
-     *
-     * (stashing fields are not used)
      */
     ParserLocation lastDocCommentLoc;
+
+    /**
+     * The location before the current token, to recover from yyless(0).
+     */
+    ParserLocation stashedLoc;
 
     /**
      * @brief Maps some positions to a DocComment, where the comment is relevant to the location.

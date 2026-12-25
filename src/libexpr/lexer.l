@@ -103,7 +103,7 @@ using YYLTYPE = nix::Parser::location_type;
 #pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
 
 #define YY_USER_INIT initLoc(yylloc)
-#define YY_USER_ACTION adjustLoc(yyscanner, yylloc, yytext, yyleng);
+#define YY_USER_ACTION adjustLoc(*yyextra, yylloc, yyleng);
 
 #define PUSH_STATE(state) yy_push_state(state, yyscanner)
 #define POP_STATE() yy_pop_state(yyscanner)
@@ -129,7 +129,7 @@ URI         [a-zA-Z][a-zA-Z0-9\+\-\.]*\:[a-zA-Z0-9\%\/\?\:\@\&\=\+\$\,\-\_\.\!\~
  /* REPL bindings mode: inject REPL_BINDINGS token at start, then switch to normal lexing */
 <REPL_BINDINGS_MODE>.|\n {
   yyless(0);
-  yylloc->unstash();
+  *yylloc = yyextra->stashedLoc;
   POP_STATE();
   return REPL_BINDINGS;
 }
@@ -246,7 +246,7 @@ or          { return OR_KW; }
 {HPATH_START}\$\{ {
   PUSH_STATE(PATH_START);
   yyless(0);
-  yylloc->unstash();
+  *yylloc = yyextra->stashedLoc;
 }
 
 <PATH_START>{PATH_SEG} {
@@ -310,7 +310,7 @@ or          { return OR_KW; }
      context (it may be ')', ';', or something of that sort) */
   POP_STATE();
   yyless(0);
-  yylloc->unstash();
+  *yylloc = yyextra->stashedLoc;
   return PATH_END;
 }
 
