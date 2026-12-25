@@ -131,32 +131,32 @@ NIX_INCOMPLETE_SWITCH_BEGIN
 
 %}
 
-%define api.value.type variant
+%define api.value.type { ::nix::SemanticValue }
 
-%type <Expr *> start expr expr_function expr_if expr_op
-%type <Expr *> expr_select expr_simple expr_app
-%type <Expr *> expr_pipe_from expr_pipe_into
-%type <std::pmr::vector<Expr *>> list
-%type <ExprAttrs *> binds binds1
-%type <FormalsBuilder> formals formal_set
-%type <Formal> formal
-%type <std::vector<AttrName>> attrpath
-%type <std::vector<std::pair<AttrName, PosIdx>>> attrs
-%type <std::vector<std::pair<PosIdx, Expr *>>> string_parts_interpolated
-%type <std::vector<std::pair<PosIdx, std::variant<Expr *, StringToken>>>> ind_string_parts
-%type <Expr *> path_start
-%type <ToBeStringyExpr> string_parts string_attr
-%type <StringToken> attr
-%token <StringToken> ID "identifier"
-%token <StringToken> STR "string"
-%token <StringToken> IND_STR "indented string"
-%token <NixInt> INT_LIT "integer"
-%token <NixFloat> FLOAT_LIT "floating-point literal"
-%token <StringToken> PATH "path"
-%token <StringToken> HPATH "'~/…' path"
-%token <StringToken> SPATH "'<…>' path"
-%token <StringToken> PATH_END "end of path"
-%token <StringToken> URI "URI"
+%type <expr> start expr expr_function expr_if expr_op
+%type <expr> expr_select expr_simple expr_app
+%type <expr> expr_pipe_from expr_pipe_into
+%type <exprs> list
+%type <attrs> binds binds1
+%type <formals> formals formal_set
+%type <formal> formal
+%type <attrPath> attrpath
+%type <attrNames> attrs
+%type <stringParts> string_parts_interpolated
+%type <indStringParts> ind_string_parts
+%type <expr> path_start
+%type <stringy> string_parts string_attr
+%type <token> attr
+%token <token> ID "identifier"
+%token <token> STR "string"
+%token <token> IND_STR "indented string"
+%token <integer> INT_LIT "integer"
+%token <floating> FLOAT_LIT "floating-point literal"
+%token <token> PATH "path"
+%token <token> HPATH "'~/…' path"
+%token <token> SPATH "'<…>' path"
+%token <token> PATH_END "end of path"
+%token <token> URI "URI"
 %token IF "'if'"
 %token THEN "'then'"
 %token ELSE "'else'"
@@ -199,6 +199,9 @@ NIX_INCOMPLETE_SWITCH_BEGIN
 
 %%
 
+/* Before every action, Bison copies $1 to $$. The rules below that only pass on their value leave it at that: storing the
+   pointer again would make the processor wait when the whole value is loaded next (failed store forwarding). */
+
 start: expr {
   state->result = $1;
 
@@ -210,7 +213,7 @@ start: expr {
   (void) yynerrs_;
 };
 
-expr: expr_function;
+expr: expr_function { (void) $$; };
 
 expr_function
   : ID ':' expr_function
@@ -253,14 +256,14 @@ expr_function
         });
       $$ = state->exprs.add<ExprLet>($2, $4);
     }
-  | expr_if
+  | expr_if { (void) $$; }
   ;
 
 expr_if
   : IF expr THEN expr ELSE expr { $$ = state->exprs.add<ExprIf>(CUR_POS, $2, $4, $6); }
-  | expr_pipe_from
-  | expr_pipe_into
-  | expr_op
+  | expr_pipe_from { (void) $$; }
+  | expr_pipe_into { (void) $$; }
+  | expr_op { (void) $$; }
   ;
 
 expr_pipe_from
@@ -293,7 +296,7 @@ expr_op
   | expr_op '*' expr_op { $$ = state->exprs.add<ExprCall>(state->at(@2), state->exprs.add<ExprVar>(state->s.mul), {$1, $3}); }
   | expr_op '/' expr_op { $$ = state->exprs.add<ExprCall>(state->at(@2), state->exprs.add<ExprVar>(state->s.div), {$1, $3}); }
   | expr_op CONCAT expr_op { $$ = state->exprs.add<ExprOpConcatLists>(state->at(@2), $1, $3); }
-  | expr_app
+  | expr_app { (void) $$; }
   ;
 
 expr_app
@@ -302,7 +305,7 @@ expr_app
        because the uncursed parse would also produce an expr_app. But we need
        to remove the cursed status in order to prevent valid things like
        `f (g or)` from triggering the warning. */
-    expr_select { $$ = $1; $$->resetCursedOr(); }
+    expr_select { $$->resetCursedOr(); }
   ;
 
 expr_select
@@ -319,7 +322,7 @@ expr_select
        be used to emit a warning when an affected expression is parsed. */
     expr_simple OR_KW
     { $$ = state->exprs.add<ExprCall>(CUR_POS, $1, {state->exprs.add<ExprVar>(CUR_POS, state->s.or_)}, state->positions.add(state->origin, @$.endOffset)); }
-  | expr_simple
+  | expr_simple { (void) $$; }
   ;
 
 expr_simple
@@ -338,8 +341,11 @@ expr_simple
   }
   | path_start PATH_END
   | path_start string_parts_interpolated PATH_END {
-      $2.insert($2.begin(), {state->at(@1), $1});
-      $$ = state->exprs.add<ExprConcatStrings>(state->exprs.alloc, CUR_POS, false, $2);
+      ParserVector<std::pair<PosIdx, Expr *>> parts{};
+      parts.push_back(state->memory, {state->at(@1), $1});
+      for (auto & part : $2)
+          parts.push_back(state->memory, part);
+      $$ = state->exprs.add<ExprConcatStrings>(state->exprs.alloc, CUR_POS, false, parts);
   }
   | SPATH {
       std::string_view path($1.p + 1, $1.l - 2);
@@ -381,12 +387,13 @@ string_parts
 
 string_parts_interpolated
   : string_parts_interpolated STR
-  { $$ = std::move($1); $$.emplace_back(state->at(@2), state->exprs.add<ExprString>(state->exprs.alloc, $2)); }
-  | string_parts_interpolated DOLLAR_CURLY expr '}' { $$ = std::move($1); $$.emplace_back(state->at(@2), $3); }
-  | DOLLAR_CURLY expr '}' { $$.emplace_back(state->at(@1), $2); }
+  { $$ = $1; $$.push_back(state->memory, {state->at(@2), state->exprs.add<ExprString>(state->exprs.alloc, $2)}); }
+  | string_parts_interpolated DOLLAR_CURLY expr '}' { $$ = $1; $$.push_back(state->memory, {state->at(@2), $3}); }
+  | DOLLAR_CURLY expr '}' { $$ = {}; $$.push_back(state->memory, {state->at(@1), $2}); }
   | STR DOLLAR_CURLY expr '}' {
-      $$.emplace_back(state->at(@1), state->exprs.add<ExprString>(state->exprs.alloc, $1));
-      $$.emplace_back(state->at(@2), $3);
+      $$ = {};
+      $$.push_back(state->memory, {state->at(@1), state->exprs.add<ExprString>(state->exprs.alloc, $1)});
+      $$.push_back(state->memory, {state->at(@2), $3});
     }
   ;
 
@@ -452,9 +459,9 @@ path_start
   ;
 
 ind_string_parts
-  : ind_string_parts IND_STR { $$ = std::move($1); $$.emplace_back(state->at(@2), $2); }
-  | ind_string_parts DOLLAR_CURLY expr '}' { $$ = std::move($1); $$.emplace_back(state->at(@2), $3); }
-  | { }
+  : ind_string_parts IND_STR { $$ = $1; $$.push_back(state->memory, {state->at(@2), $2}); }
+  | ind_string_parts DOLLAR_CURLY expr '}' { $$ = $1; $$.push_back(state->memory, {state->at(@2), $3}); }
+  | { $$ = {}; }
   ;
 
 binds
@@ -465,7 +472,7 @@ binds
 binds1
   : binds1[accum] attrpath '=' expr ';'
     { $$ = $accum;
-      state->addAttr($$, std::move($attrpath), @attrpath, $expr, @expr);
+      state->addAttr($$, $attrpath, @attrpath, $expr, @expr);
     }
   | binds[accum] INHERIT attrs ';'
     { $$ = $accum;
@@ -496,16 +503,16 @@ binds1
     }
   | attrpath '=' expr ';'
     { $$ = state->exprs.add<ExprAttrs>();
-      state->addAttr($$, std::move($attrpath), @attrpath, $expr, @expr);
+      state->addAttr($$, $attrpath, @attrpath, $expr, @expr);
     }
   ;
 
 attrs
-  : attrs attr { $$ = std::move($1); $$.emplace_back(state->symbols.create($2), state->at(@2)); }
+  : attrs attr { $$ = $1; $$.push_back(state->memory, {state->symbols.create($2), state->at(@2)}); }
   | attrs string_attr
-    { $$ = std::move($1);
+    { $$ = $1;
       $2.visit(overloaded{
-          [&](std::string_view str) { $$.emplace_back(state->symbols.create(str), state->at(@2)); },
+          [&](std::string_view str) { $$.push_back(state->memory, {state->symbols.create(str), state->at(@2)}); },
           [&](Expr * expr) {
                 throw ParseError({
                     .msg = HintFmt("dynamic attributes not allowed in inherit"),
@@ -514,23 +521,24 @@ attrs
           }}
       );
     }
-  | { }
+  | { $$ = {}; }
   ;
 
 attrpath
-  : attrpath '.' attr { $$ = std::move($1); $$.emplace_back(state->symbols.create($3)); }
+  : attrpath '.' attr { $$ = $1; $$.push_back(state->memory, state->symbols.create($3)); }
   | attrpath '.' string_attr
-    { $$ = std::move($1);
+    { $$ = $1;
       $3.visit(overloaded{
-          [&](std::string_view str) { $$.emplace_back(state->symbols.create(str)); },
-          [&](Expr * expr) { $$.emplace_back(expr); }}
+          [&](std::string_view str) { $$.push_back(state->memory, state->symbols.create(str)); },
+          [&](Expr * expr) { $$.push_back(state->memory, expr); }}
       );
     }
-  | attr { $$.emplace_back(state->symbols.create($1)); }
+  | attr { $$ = {}; $$.push_back(state->memory, state->symbols.create($1)); }
   | string_attr
-    { $1.visit(overloaded{
-          [&](std::string_view str) { $$.emplace_back(state->symbols.create(str)); },
-          [&](Expr * expr) { $$.emplace_back(expr); }}
+    { $$ = {};
+      $1.visit(overloaded{
+          [&](std::string_view str) { $$.push_back(state->memory, state->symbols.create(str)); },
+          [&](Expr * expr) { $$.push_back(state->memory, expr); }}
       );
     }
   ;
@@ -541,28 +549,28 @@ attr
   ;
 
 string_attr
-  : '"' string_parts '"' { $$ = std::move($2); }
+  : '"' string_parts '"' { $$ = $2; }
   | DOLLAR_CURLY expr '}' { $$ = {$2}; }
   ;
 
 list
-  : list expr_select { $$ = std::move($1); $$.push_back($2); /* !!! dangerous */; $2->warnIfCursedOr(state->symbols, state->positions); }
-  | { }
+  : list expr_select { $$ = $1; $$.push_back(state->memory, $2); /* !!! dangerous */; $2->warnIfCursedOr(state->symbols, state->positions); }
+  | { $$ = {}; }
   ;
 
 formal_set
-  : '{' formals ',' ELLIPSIS '}' { $$ = std::move($formals); $$.ellipsis = true; }
-  | '{' ELLIPSIS '}'                                       { $$.ellipsis = true; }
-  | '{' formals ',' '}'          { $$ = std::move($formals); $$.ellipsis = false; }
-  | '{' formals '}'              { $$ = std::move($formals); $$.ellipsis = false; }
-  | '{' '}'                                                { $$.ellipsis = false; }
+  : '{' formals ',' ELLIPSIS '}' { $$ = $formals; $$.ellipsis = true; }
+  | '{' ELLIPSIS '}'                                       { $$ = {}; $$.ellipsis = true; }
+  | '{' formals ',' '}'          { $$ = $formals; $$.ellipsis = false; }
+  | '{' formals '}'              { $$ = $formals; $$.ellipsis = false; }
+  | '{' '}'                                                { $$ = {}; }
   ;
 
 formals
   : formals[accum] ',' formal
-    { $$ = std::move($accum); $$.formals.emplace_back(std::move($formal)); }
+    { $$ = $accum; $$.formals.push_back(state->memory, $formal); }
   | formal
-    { $$.formals.emplace_back(std::move($formal)); }
+    { $$ = {}; $$.formals.push_back(state->memory, $formal); }
   ;
 
 formal

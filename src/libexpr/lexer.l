@@ -162,11 +162,11 @@ or          { return OR_KW; }
               return PIPE_INTO;
             }
 
-{ID}        { yylval->emplace<StringToken>(yytext, (size_t) yyleng); return ID; }
+{ID}        { yylval->token = {yytext, (size_t) yyleng}; return ID; }
 {INT}       { errno = 0;
               std::optional<int64_t> numMay = string2Int<int64_t>(yytext);
               if (numMay.has_value()) {
-                  yylval->emplace<NixInt>(*numMay);
+                  yylval->integer = NixInt(*numMay);
               } else {
                   throw ParseError(ErrorInfo{
                       .msg = HintFmt("invalid integer '%1%'", yytext),
@@ -176,7 +176,7 @@ or          { return OR_KW; }
               return INT_LIT;
             }
 {FLOAT}     { errno = 0;
-              yylval->emplace<NixFloat>(strtod(yytext, 0));
+              yylval->floating = strtod(yytext, 0);
               if (errno != 0)
                   throw ParseError(ErrorInfo{
                       .msg = HintFmt("invalid float '%1%'", yytext),
@@ -203,7 +203,7 @@ or          { return OR_KW; }
                 /* It is impossible to match strings ending with '$' with one
                    regex because trailing contexts are only valid at the end
                    of a rule. (A sane but undocumented limitation.) */
-                yylval->emplace<StringToken>(unescapeStr(yytext, yyleng, state->positions, CUR_POS));
+                yylval->token = unescapeStr(yytext, yyleng, state->positions, CUR_POS);
                 return STR;
               }
 <STRING>\$\{  { PUSH_STATE(DEFAULT); return DOLLAR_CURLY; }
@@ -218,27 +218,27 @@ or          { return OR_KW; }
 
 \'\'(\ *\n)?     { PUSH_STATE(IND_STRING); return IND_STRING_OPEN; }
 <IND_STRING>([^\$\']|\$[^\{\']|\'[^\'\$])+ {
-                   yylval->emplace<StringToken>(yytext, (size_t) yyleng, true);
-                   forceNoNullByte(yylval->as<StringToken>(), &state->positions, CUR_POS);
+                   yylval->token = {yytext, (size_t) yyleng, true};
+                   forceNoNullByte(yylval->token, &state->positions, CUR_POS);
                    return IND_STR;
                  }
 <IND_STRING>\'\'\$ |
 <IND_STRING>\$   {
-                   yylval->emplace<StringToken>("$", 1);
+                   yylval->token = {"$", 1};
                    return IND_STR;
                  }
 <IND_STRING>\'\'\' {
-                   yylval->emplace<StringToken>("''", 2);
+                   yylval->token = {"''", 2};
                    return IND_STR;
                  }
 <IND_STRING>\'\'\\{ANY} {
-                   yylval->emplace<StringToken>(unescapeStr(yytext + 2, yyleng - 2, state->positions, CUR_POS));
+                   yylval->token = unescapeStr(yytext + 2, yyleng - 2, state->positions, CUR_POS);
                    return IND_STR;
                  }
 <IND_STRING>\$\{ { PUSH_STATE(DEFAULT); return DOLLAR_CURLY; }
 <IND_STRING>\'\' { POP_STATE(); return IND_STRING_CLOSE; }
 <IND_STRING>\'   {
-                   yylval->emplace<StringToken>("'", 1);
+                   yylval->token = {"'", 1};
                    return IND_STR;
                  }
 
@@ -252,14 +252,14 @@ or          { return OR_KW; }
 <PATH_START>{PATH_SEG} {
   POP_STATE();
   PUSH_STATE(INPATH_SLASH);
-  yylval->emplace<StringToken>(yytext, (size_t) yyleng);
+  yylval->token = {yytext, (size_t) yyleng};
   return PATH;
 }
 
 <PATH_START>{HPATH_START} {
   POP_STATE();
   PUSH_STATE(INPATH_SLASH);
-  yylval->emplace<StringToken>(yytext, (size_t) yyleng);
+  yylval->token = {yytext, (size_t) yyleng};
   return HPATH;
 }
 
@@ -276,7 +276,7 @@ or          { return OR_KW; }
     PUSH_STATE(INPATH_SLASH);
   else
     PUSH_STATE(INPATH);
-  yylval->emplace<StringToken>(yytext, (size_t) yyleng);
+  yylval->token = {yytext, (size_t) yyleng};
   return PATH;
 }
 {HPATH} {
@@ -284,7 +284,7 @@ or          { return OR_KW; }
     PUSH_STATE(INPATH_SLASH);
   else
     PUSH_STATE(INPATH);
-  yylval->emplace<StringToken>(yytext, (size_t) yyleng);
+  yylval->token = {yytext, (size_t) yyleng};
   return HPATH;
 }
 
@@ -300,7 +300,7 @@ or          { return OR_KW; }
       PUSH_STATE(INPATH_SLASH);
   else
       PUSH_STATE(INPATH);
-  yylval->emplace<StringToken>(yytext, (size_t) yyleng);
+  yylval->token = {yytext, (size_t) yyleng};
   return STR;
 }
 <INPATH>{ANY} |
@@ -322,8 +322,8 @@ or          { return OR_KW; }
   });
 }
 
-{SPATH}     { yylval->emplace<StringToken>(yytext, (size_t) yyleng); return SPATH; }
-{URI}       { yylval->emplace<StringToken>(yytext, (size_t) yyleng); return URI; }
+{SPATH}     { yylval->token = {yytext, (size_t) yyleng}; return SPATH; }
+{URI}       { yylval->token = {yytext, (size_t) yyleng}; return URI; }
 
 %{
 // Doc comment rule

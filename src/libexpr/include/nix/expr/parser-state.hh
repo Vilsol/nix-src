@@ -2,6 +2,8 @@
 ///@file
 
 #include <limits>
+#include <memory>
+#include <memory_resource>
 
 #include "nix/expr/eval.hh"
 #include "nix/expr/value.hh"
@@ -23,6 +25,81 @@ struct StringToken
     operator std::string_view() const
     {
         return {p, l};
+    }
+};
+
+/**
+ * A growing array for the semantic values of the parser. Bison copies these values for every rule that it applies and
+ * drops them on errors, so they are trivially copyable: the elements belong to the `memory` that is passed in, and
+ * only one of the copies may be appended to.
+ */
+template<typename T>
+class ParserVector
+{
+    static_assert(std::is_trivially_destructible_v<T>);
+
+    T * elems;
+    uint32_t size_;
+    uint32_t capacity;
+
+public:
+    ParserVector() = default;
+
+    void push_back(std::pmr::memory_resource & memory, const T & elem)
+    {
+        if (size_ == capacity) [[unlikely]] {
+            uint32_t newCapacity = capacity ? 2 * capacity : 4;
+            auto newElems = static_cast<T *>(memory.allocate(newCapacity * sizeof(T), alignof(T)));
+            std::uninitialized_copy_n(elems, size_, newElems);
+            elems = newElems;
+            capacity = newCapacity;
+        }
+        std::construct_at(elems + size_++, elem);
+    }
+
+    /**
+     * Drop all but the first `n` elements.
+     */
+    void truncate(size_t n)
+    {
+        assert(n <= size_);
+        size_ = n;
+    }
+
+    T * begin() const
+    {
+        return elems;
+    }
+
+    T * end() const
+    {
+        return elems + size_;
+    }
+
+    size_t size() const
+    {
+        return size_;
+    }
+
+    bool empty() const
+    {
+        return size_ == 0;
+    }
+
+    T & operator[](size_t i) const
+    {
+        return elems[i];
+    }
+};
+
+struct ParserFormals
+{
+    ParserVector<Formal> formals;
+    bool ellipsis;
+
+    operator Formals() const
+    {
+        return {formals, ellipsis};
     }
 };
 
@@ -105,6 +182,33 @@ public:
     }
 };
 
+/**
+ * The value of a symbol in the grammar. `%type` says which member is in use.
+ */
+union SemanticValue
+{
+    Expr * expr;
+    ExprAttrs * attrs;
+    StringToken token;
+    NixInt integer;
+    NixFloat floating;
+    ToBeStringyExpr stringy;
+    Formal formal;
+    ParserFormals formals;
+    ParserVector<Expr *> exprs;
+    ParserVector<AttrName> attrPath;
+    ParserVector<std::pair<AttrName, PosIdx>> attrNames;
+    ParserVector<std::pair<PosIdx, Expr *>> stringParts;
+    ParserVector<std::pair<PosIdx, std::variant<Expr *, StringToken>>> indStringParts;
+
+    SemanticValue()
+        : expr(nullptr)
+    {
+    }
+};
+
+static_assert(std::is_trivially_copyable_v<SemanticValue>);
+
 struct LexerState
 {
     /**
@@ -151,21 +255,27 @@ struct ParserState
     static constexpr Expr::AstSymbols s = StaticEvalSymbols::create().exprSymbols;
     const EvalSettings & settings;
 
-    void dupAttr(const AttrSelectionPath & attrPath, const PosIdx pos, const PosIdx prevPos);
+    /**
+     * Holds the elements of `ParserVector`s until everything is parsed.
+     */
+    std::pmr::monotonic_buffer_resource memory = {};
+
+    void dupAttr(std::span<const AttrName> attrPath, const PosIdx pos, const PosIdx prevPos);
     void dupAttr(Symbol attr, const PosIdx pos, const PosIdx prevPos);
     void addAttr(
         ExprAttrs * attrs,
-        AttrSelectionPath && attrPath,
+        ParserVector<AttrName> attrPath,
         const ParserLocation & loc,
         Expr * e,
         const ParserLocation & exprLoc);
-    void addAttr(ExprAttrs * attrs, AttrSelectionPath & attrPath, const Symbol & symbol, ExprAttrs::AttrDef && def);
-    void validateFormals(FormalsBuilder & formals, PosIdx pos = noPos, Symbol arg = {});
+    void
+    addAttr(ExprAttrs * attrs, ParserVector<AttrName> & attrPath, const Symbol & symbol, ExprAttrs::AttrDef && def);
+    void validateFormals(const Formals & formals, PosIdx pos = noPos, Symbol arg = {});
     Expr * stripIndentation(const PosIdx pos, std::span<std::pair<PosIdx, std::variant<Expr *, StringToken>>> es);
     PosIdx at(const ParserLocation & loc);
 };
 
-inline void ParserState::dupAttr(const AttrSelectionPath & attrPath, const PosIdx pos, const PosIdx prevPos)
+inline void ParserState::dupAttr(std::span<const AttrName> attrPath, const PosIdx pos, const PosIdx prevPos)
 {
     throw ParseError(
         {.msg = HintFmt(
@@ -182,12 +292,12 @@ inline void ParserState::dupAttr(Symbol attr, const PosIdx pos, const PosIdx pre
 
 inline void ParserState::addAttr(
     ExprAttrs * attrs,
-    AttrSelectionPath && attrPath,
+    ParserVector<AttrName> attrPath,
     const ParserLocation & loc,
     Expr * e,
     const ParserLocation & exprLoc)
 {
-    AttrSelectionPath::iterator i;
+    AttrName * i;
     // All attrpaths have at least one attr
     assert(!attrPath.empty());
     auto pos = at(loc);
@@ -200,7 +310,7 @@ inline void ParserState::addAttr(
             if (j != attrs->attrs->end()) {
                 nested = dynamic_cast<ExprAttrs *>(j->second.e);
                 if (!nested) {
-                    attrPath.erase(i + 1, attrPath.end());
+                    attrPath.truncate(i + 1 - attrPath.begin());
                     dupAttr(attrPath, pos, j->second.pos);
                 }
             } else {
@@ -232,8 +342,8 @@ inline void ParserState::addAttr(
  * Precondition: attrPath is used for error messages and should already contain
  * symbol as its last element.
  */
-inline void
-ParserState::addAttr(ExprAttrs * attrs, AttrSelectionPath & attrPath, const Symbol & symbol, ExprAttrs::AttrDef && def)
+inline void ParserState::addAttr(
+    ExprAttrs * attrs, ParserVector<AttrName> & attrPath, const Symbol & symbol, ExprAttrs::AttrDef && def)
 {
     ExprAttrs::AttrDefs::iterator j = attrs->attrs->find(symbol);
     if (j != attrs->attrs->end()) {
@@ -258,9 +368,9 @@ ParserState::addAttr(ExprAttrs * attrs, AttrSelectionPath & attrPath, const Symb
                     auto & from = dynamic_cast<ExprInheritFrom &>(*sel.e);
                     from.displ += jAttrs->inheritFromExprs->size();
                 }
-                attrPath.emplace_back(AttrName(ad.first));
+                attrPath.push_back(memory, AttrName(ad.first));
                 addAttr(jAttrs, attrPath, ad.first, std::move(ad.second));
-                attrPath.pop_back();
+                attrPath.truncate(attrPath.size() - 1);
             }
             ae->attrs->clear();
             jAttrs->dynamicAttrs->insert(
@@ -285,7 +395,7 @@ ParserState::addAttr(ExprAttrs * attrs, AttrSelectionPath & attrPath, const Symb
     }
 }
 
-inline void ParserState::validateFormals(FormalsBuilder & formals, PosIdx pos, Symbol arg)
+inline void ParserState::validateFormals(const Formals & formals, PosIdx pos, Symbol arg)
 {
     std::sort(formals.formals.begin(), formals.formals.end(), [](const auto & a, const auto & b) {
         return std::tie(a.name, a.pos) < std::tie(b.name, b.pos);

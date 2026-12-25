@@ -89,8 +89,6 @@ struct AttrName
 
 static_assert(std::is_trivially_copy_constructible_v<AttrName>);
 
-typedef std::vector<AttrName> AttrSelectionPath;
-
 std::string showAttrSelectionPath(const SymbolTable & symbols, std::span<const AttrName> attrPath);
 
 /* Abstract syntax of Nix expressions. */
@@ -503,23 +501,6 @@ struct Formal
     Expr * def;
 };
 
-struct FormalsBuilder
-{
-    typedef std::vector<Formal> Formals_;
-    /**
-     * @pre Sorted according to predicate (std::tie(a.name, a.pos) < std::tie(b.name, b.pos)).
-     */
-    Formals_ formals;
-    bool ellipsis;
-
-    bool has(Symbol arg) const
-    {
-        auto it = std::lower_bound(
-            formals.begin(), formals.end(), arg, [](const Formal & f, const Symbol & sym) { return f.name < sym; });
-        return it != formals.end() && it->name == arg;
-    }
-};
-
 struct Formals
 {
     std::span<Formal> formals;
@@ -576,7 +557,7 @@ public:
         std::pmr::polymorphic_allocator<char> & alloc,
         PosIdx pos,
         Symbol arg,
-        const FormalsBuilder & formals,
+        const Formals & formals,
         Expr * body)
         : pos(pos)
         , arg(arg)
@@ -610,7 +591,7 @@ public:
         const PosTable & positions,
         std::pmr::polymorphic_allocator<char> & alloc,
         PosIdx pos,
-        const FormalsBuilder & formals,
+        const Formals & formals,
         Expr * body)
         : ExprLambda(positions, alloc, pos, Symbol(), formals, body) {};
 
