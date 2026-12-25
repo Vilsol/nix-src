@@ -20,28 +20,75 @@ namespace {
 
 struct RegexCache : EvalState::Extension
 {
-    struct Entry
-    {
-        ref<const std::regex> regex;
+    /**
+     * The results for the strings that a regex was applied to, as evaluations do that to the same strings over and
+     * over again. Null if the regex did not match.
+     */
+    using Results = boost::concurrent_flat_map<
+        std::string,
+        Value *,
+        StringViewHash,
+        std::equal_to<>,
+        gc_root_allocator<std::pair<const std::string, Value *>>>;
 
-        Entry(const char * s, size_t count)
-            : regex(make_ref<const std::regex>(s, count, std::regex::extended))
+    struct Regex
+    {
+        const std::regex regex;
+        Results matches;
+        Results splits;
+
+        Regex(const char * s, size_t count)
+            : regex(s, count, std::regex::extended)
         {
         }
     };
 
-    boost::concurrent_flat_map<std::string, Entry, StringViewHash, std::equal_to<>> cache;
+    static constexpr size_t maxStringSize = 1024;
+    static constexpr size_t maxResultsSize = 32 * 1024 * 1024;
 
-    ref<const std::regex> get(std::string_view re)
+    boost::concurrent_flat_map<std::string, ref<Regex>, StringViewHash, std::equal_to<>> cache;
+
+    /**
+     * Roughly the memory used by all results.
+     */
+    std::atomic<size_t> resultsSize = 0;
+
+    ref<Regex> get(std::string_view re)
     {
-        std::optional<ref<const std::regex>> regex;
-        cache.try_emplace_and_cvisit(
-            re,
-            /*s=*/re.data(),
-            /*count=*/re.size(),
-            [&regex](const auto & kv) { regex = kv.second.regex; },
-            [&regex](const auto & kv) { regex = kv.second.regex; });
+        std::optional<ref<Regex>> regex;
+        if (!cache.cvisit(re, [&regex](const auto & kv) { regex = kv.second; }))
+            cache.try_emplace_and_cvisit(
+                re,
+                make_ref<Regex>(re.data(), re.size()),
+                [&regex](const auto & kv) { regex = kv.second; },
+                [&regex](const auto & kv) { regex = kv.second; });
         return *regex;
+    }
+
+    Value * getResult(Results & results, std::string_view s, auto && compute)
+    {
+        Value * result = nullptr;
+        if (results.cvisit(s, [&result](const auto & kv) { result = kv.second; }))
+            return result;
+
+        result = compute();
+
+        if (s.size() <= maxStringSize) {
+            size_t size = 64 + s.size();
+            if (result)
+                /* A pointer, a value and a short string per element, and `split` has nested lists. */
+                size += 2 * s.size() + 64 * result->listSize();
+            if (resultsSize.fetch_add(size, std::memory_order_relaxed) + size > maxResultsSize) {
+                resultsSize.store(size, std::memory_order_relaxed);
+                cache.visit_all([](auto & kv) {
+                    kv.second->matches.clear();
+                    kv.second->splits.clear();
+                });
+            }
+            results.emplace(s, result);
+        }
+
+        return result;
     }
 };
 
@@ -55,26 +102,31 @@ void prim_match(EvalState & state, CallSite callSite, Value * const * args, Valu
 
     try {
 
-        auto regex = state.getExtension(rRegexCache).get(re);
+        auto & cache = state.getExtension(rRegexCache);
+        auto regex = cache.get(re);
 
-        NixStringContext context;
-        const auto str = state.forceString(
-            *args[1], context, noPos, "while evaluating the second argument passed to builtins.match");
+        const auto str =
+            state.forceString(*args[1], noPos, "while evaluating the second argument passed to builtins.match");
 
-        std::cmatch match;
-        if (!std::regex_match(str.begin(), str.end(), match, *regex)) {
+        auto result = cache.getResult(regex->matches, str, [&]() -> Value * {
+            std::cmatch match;
+            if (!std::regex_match(str.begin(), str.end(), match, regex->regex))
+                return nullptr;
+
+            // the first match is the whole string
+            auto list = state.buildList(match.size() - 1);
+            for (const auto & [i, v2] : enumerate(list))
+                if (!match[i + 1].matched)
+                    v2 = &Value::vNull;
+                else
+                    v2 = mkString(state, match[i + 1]);
+            return state.allocValue(list);
+        });
+
+        if (result)
+            v = *result;
+        else
             v.mkNull();
-            return;
-        }
-
-        // the first match is the whole string
-        auto list = state.buildList(match.size() - 1);
-        for (const auto & [i, v2] : enumerate(list))
-            if (!match[i + 1].matched)
-                v2 = &Value::vNull;
-            else
-                v2 = mkString(state, match[i + 1]);
-        v.mkList(list);
 
     } catch (std::regex_error & e) {
         if (e.code() == std::regex_constants::error_space) {
@@ -129,55 +181,67 @@ void prim_split(EvalState & state, CallSite callSite, Value * const * args, Valu
 
     try {
 
-        auto regex = state.getExtension(rRegexCache).get(re);
+        auto & cache = state.getExtension(rRegexCache);
+        auto regex = cache.get(re);
 
-        NixStringContext context;
-        const auto str = state.forceString(
-            *args[1], context, noPos, "while evaluating the second argument passed to builtins.split");
+        const auto str =
+            state.forceString(*args[1], noPos, "while evaluating the second argument passed to builtins.split");
 
-        auto begin = std::cregex_iterator(str.begin(), str.end(), *regex);
-        auto end = std::cregex_iterator();
+        auto result = cache.getResult(regex->splits, str, [&]() -> Value * {
+            auto begin = std::cregex_iterator(str.begin(), str.end(), regex->regex);
+            auto end = std::cregex_iterator();
 
-        // Any matches results are surrounded by non-matching results.
-        const size_t len = std::distance(begin, end);
-        auto list = state.buildList(2 * len + 1);
-        size_t idx = 0;
+            // Any matches results are surrounded by non-matching results.
+            const size_t len = std::distance(begin, end);
+            if (len == 0)
+                return nullptr;
 
-        if (len == 0) {
-            list[0] = args[1];
-            v.mkList(list);
-            return;
-        }
+            auto list = state.buildList(2 * len + 1);
+            size_t idx = 0;
 
-        for (auto i = begin; i != end; ++i) {
-            assert(idx <= 2 * len + 1 - 3);
-            const auto & match = *i;
+            for (auto i = begin; i != end; ++i) {
+                assert(idx <= 2 * len + 1 - 3);
+                const auto & match = *i;
 
-            // Add a string for non-matched characters.
-            list[idx++] = mkString(state, match.prefix());
+                // Add a string for non-matched characters.
+                list[idx++] = mkString(state, match.prefix());
 
-            // Add a list for matched substrings.
-            const size_t slen = match.size() - 1;
+                // Add a list for matched substrings.
+                const size_t slen = match.size() - 1;
 
-            // Start at 1, because the first match is the whole string.
-            auto list2 = state.buildList(slen);
-            for (const auto & [si, v2] : enumerate(list2)) {
-                if (!match[si + 1].matched)
-                    v2 = &Value::vNull;
-                else
-                    v2 = mkString(state, match[si + 1]);
+                // Start at 1, because the first match is the whole string.
+                auto list2 = state.buildList(slen);
+                for (const auto & [si, v2] : enumerate(list2)) {
+                    if (!match[si + 1].matched)
+                        v2 = &Value::vNull;
+                    else
+                        v2 = mkString(state, match[si + 1]);
+                }
+
+                list[idx++] = state.allocValue(list2);
+
+                // Add a string for non-matched suffix characters.
+                if (idx == 2 * len)
+                    list[idx++] = mkString(state, match.suffix());
             }
 
-            list[idx++] = state.allocValue(list2);
+            assert(idx == 2 * len + 1);
 
-            // Add a string for non-matched suffix characters.
-            if (idx == 2 * len)
-                list[idx++] = mkString(state, match.suffix());
+            return state.allocValue(list);
+        });
+
+        if (result) {
+            /* Don't share the lists of substrings, since printing shows shared ones as `«repeated»`. */
+            auto list = state.buildList(result->listSize());
+            for (const auto & [n, elem] : enumerate(result->listView()))
+                list[n] = elem->isList() ? state.allocValue(*elem) : elem;
+            v.mkList(list);
+        } else {
+            // The string itself, which keeps its context.
+            auto list = state.buildList(1);
+            list[0] = args[1];
+            v.mkList(list);
         }
-
-        assert(idx == 2 * len + 1);
-
-        v.mkList(list);
 
     } catch (std::regex_error & e) {
         if (e.code() == std::regex_constants::error_space) {
