@@ -2,6 +2,8 @@
 #include "nix/expr/value.hh"
 #include "nix/expr/eval.hh"
 
+#include <charconv>
+#include <cmath>
 #include <limits>
 #include <boost/container/small_vector.hpp>
 #include <nlohmann/json.hpp>
@@ -252,10 +254,369 @@ public:
     }
 };
 
+/**
+ * A parser for valid JSON that reads strings eight characters at a time and copies them only once, unlike the one of
+ * nlohmann. It gives up on everything unusual, so that nlohmann's parser decides what is an error and how it looks.
+ */
+class FastJSONParser
+{
+    struct Elem
+    {
+        Symbol name;
+        uint32_t index;
+        Value * value;
+    };
+
+    static constexpr size_t maxDepth = 128;
+
+    EvalState & state;
+    const char * p;
+    const char * const end;
+
+    /**
+     * The elements so far of all the lists and objects that contain the current position. They are only reachable from
+     * here for the garbage collector.
+     */
+    std::vector<Elem, traceable_allocator<Elem>> elems;
+
+    /**
+     * The current string, if it has escape sequences.
+     */
+    std::string unescaped;
+
+    void skipSpace()
+    {
+        while (p != end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t'))
+            p++;
+    }
+
+    bool accept(char c)
+    {
+        skipSpace();
+        if (p == end || *p != c)
+            return false;
+        p++;
+        return true;
+    }
+
+    bool acceptLiteral(std::string_view s)
+    {
+        if (!std::string_view(p, end).starts_with(s))
+            return false;
+        p += s.size();
+        return true;
+    }
+
+    /**
+     * Whether the next eight characters are ASCII and neither control characters, quotes nor backslashes. May wrongly
+     * say no.
+     */
+    bool nextArePlain() const
+    {
+        if (end - p < 8)
+            return false;
+        constexpr uint64_t ones = 0x0101010101010101;
+        uint64_t x;
+        std::memcpy(&x, p, 8);
+        return !((x | (x - ones * 0x20) | ((x ^ ones * '"') - ones) | ((x ^ ones * '\\') - ones)) & ones * 0x80);
+    }
+
+    bool skipUTF8()
+    {
+        auto at = [&](size_t i) -> unsigned char { return i < size_t(end - p) ? p[i] : 0; };
+        auto isTail = [&](size_t i) { return (at(i) & 0xc0) == 0x80; };
+        auto c = at(0), c2 = at(1);
+        size_t length;
+        if (c >= 0xc2 && c <= 0xdf)
+            length = 2;
+        else if (c >= 0xe0 && c <= 0xef && !(c == 0xe0 && c2 < 0xa0) && !(c == 0xed && c2 > 0x9f))
+            length = 3;
+        else if (c >= 0xf0 && c <= 0xf4 && !(c == 0xf0 && c2 < 0x90) && !(c == 0xf4 && c2 > 0x8f))
+            length = 4;
+        else
+            return false;
+        for (size_t i = 1; i < length; i++)
+            if (!isTail(i))
+                return false;
+        p += length;
+        return true;
+    }
+
+    std::optional<uint32_t> parseHex4()
+    {
+        uint32_t n = 0;
+        if (end - p < 4)
+            return {};
+        auto [last, err] = std::from_chars(p, p + 4, n, 16);
+        if (err != std::errc() || last != p + 4)
+            return {};
+        p += 4;
+        return n;
+    }
+
+    bool parseEscape()
+    {
+        if (p == end)
+            return false;
+        switch (*p++) {
+        case '"':
+            unescaped += '"';
+            return true;
+        case '\\':
+            unescaped += '\\';
+            return true;
+        case '/':
+            unescaped += '/';
+            return true;
+        case 'b':
+            unescaped += '\b';
+            return true;
+        case 'f':
+            unescaped += '\f';
+            return true;
+        case 'n':
+            unescaped += '\n';
+            return true;
+        case 'r':
+            unescaped += '\r';
+            return true;
+        case 't':
+            unescaped += '\t';
+            return true;
+        case 'u': {
+            auto n = parseHex4();
+            /* Nix strings cannot contain NUL. */
+            if (!n || *n == 0 || (*n >= 0xdc00 && *n <= 0xdfff))
+                return false;
+            auto c = *n;
+            if (c >= 0xd800 && c <= 0xdbff) {
+                if (!acceptLiteral("\\u"))
+                    return false;
+                auto low = parseHex4();
+                if (!low || *low < 0xdc00 || *low > 0xdfff)
+                    return false;
+                c = 0x10000 + ((c - 0xd800) << 10) + (*low - 0xdc00);
+            }
+            if (c < 0x80)
+                unescaped += c;
+            else if (c < 0x800) {
+                unescaped += 0xc0 | c >> 6;
+                unescaped += 0x80 | (c & 0x3f);
+            } else if (c < 0x10000) {
+                unescaped += 0xe0 | c >> 12;
+                unescaped += 0x80 | (c >> 6 & 0x3f);
+                unescaped += 0x80 | (c & 0x3f);
+            } else {
+                unescaped += 0xf0 | c >> 18;
+                unescaped += 0x80 | (c >> 12 & 0x3f);
+                unescaped += 0x80 | (c >> 6 & 0x3f);
+                unescaped += 0x80 | (c & 0x3f);
+            }
+            return true;
+        }
+        default:
+            return false;
+        }
+    }
+
+    /**
+     * Parse a string after its opening quote. The result is valid until the next call.
+     */
+    std::optional<std::string_view> parseString()
+    {
+        auto start = p;
+        bool hasEscapes = false;
+
+        while (true) {
+            while (nextArePlain())
+                p += 8;
+            if (p == end)
+                return {};
+            unsigned char c = *p;
+            if (c == '"') {
+                std::string_view rest(start, p++);
+                if (!hasEscapes)
+                    return rest;
+                unescaped += rest;
+                return std::string_view(unescaped);
+            } else if (c == '\\') {
+                if (!hasEscapes)
+                    unescaped.clear();
+                hasEscapes = true;
+                unescaped.append(start, p++);
+                if (!parseEscape())
+                    return {};
+                start = p;
+            } else if (c >= 0x80) {
+                if (!skipUTF8())
+                    return {};
+            } else if (c < 0x20)
+                return {};
+            else
+                p++;
+        }
+    }
+
+    bool parseNumber(Value & v)
+    {
+        auto isDigit = [&] { return p != end && *p >= '0' && *p <= '9'; };
+        auto skipDigits = [&] {
+            auto start = p;
+            while (isDigit())
+                p++;
+            return p - start;
+        };
+
+        auto start = p;
+        if (*p == '-')
+            p++;
+        auto digits = p;
+        auto count = skipDigits();
+        if (count == 0 || (count > 1 && *digits == '0'))
+            return false;
+
+        if (p != end && (*p == '.' || *p == 'e' || *p == 'E')) {
+            if (*p == '.') {
+                p++;
+                if (!skipDigits())
+                    return false;
+            }
+            if (p != end && (*p == 'e' || *p == 'E')) {
+                p++;
+                if (p != end && (*p == '+' || *p == '-'))
+                    p++;
+                if (!skipDigits())
+                    return false;
+            }
+            NixFloat f;
+            auto [last, err] = std::from_chars(start, p, f);
+            if (err != std::errc() || last != p || !std::isfinite(f))
+                return false;
+            v.mkFloat(f);
+            return true;
+        }
+
+        NixInt::Inner n;
+        if (std::from_chars(start, p, n).ec != std::errc())
+            return false;
+        v.mkInt(n);
+        return true;
+    }
+
+    Value & addElem(Symbol name)
+    {
+        auto v = state.allocValue();
+        elems.push_back({name, (uint32_t) elems.size(), v});
+        return *v;
+    }
+
+    bool parseList(Value & v, size_t depth)
+    {
+        auto start = elems.size();
+        if (!accept(']')) {
+            do
+                if (!parseValue(addElem({}), depth))
+                    return false;
+            while (accept(','));
+            if (!accept(']'))
+                return false;
+        }
+        auto list = state.buildList(elems.size() - start);
+        for (const auto & [n, v2] : enumerate(list))
+            v2 = elems[start + n].value;
+        v.mkList(list);
+        elems.resize(start);
+        return true;
+    }
+
+    bool parseObject(Value & v, size_t depth)
+    {
+        auto start = elems.size();
+        if (!accept('}')) {
+            do {
+                if (!accept('"'))
+                    return false;
+                auto name = parseString();
+                if (!name)
+                    return false;
+                auto & value = addElem(state.symbols.create(*name));
+                if (!accept(':') || !parseValue(value, depth))
+                    return false;
+            } while (accept(','));
+            if (!accept('}'))
+                return false;
+        }
+        /* As in `JSONSax`, the last of several equal keys wins. Not a stable sort, since that would hide values from
+           the garbage collector in a buffer of its own. */
+        std::span attrs(elems.begin() + start, elems.end());
+        std::ranges::sort(attrs, {}, [](const Elem & e) { return std::pair(e.name, e.index); });
+        auto attrs2 = state.buildBindings(attrs.size());
+        for (size_t i = 0; i < attrs.size(); ++i)
+            if (i + 1 == attrs.size() || attrs[i + 1].name != attrs[i].name)
+                attrs2.insert(attrs[i].name, attrs[i].value);
+        v.mkAttrs(attrs2.alreadySorted());
+        elems.resize(start);
+        return true;
+    }
+
+    bool parseValue(Value & v, size_t depth)
+    {
+        if (accept('"')) {
+            auto s = parseString();
+            if (!s)
+                return false;
+            v.mkString(*s, state.mem);
+            return true;
+        }
+        if (p == end)
+            return false;
+        switch (*p) {
+        case '{':
+            p++;
+            return depth < maxDepth && parseObject(v, depth + 1);
+        case '[':
+            p++;
+            return depth < maxDepth && parseList(v, depth + 1);
+        case 't':
+            v.mkBool(true);
+            return acceptLiteral("true");
+        case 'f':
+            v.mkBool(false);
+            return acceptLiteral("false");
+        case 'n':
+            v.mkNull();
+            return acceptLiteral("null");
+        default:
+            return parseNumber(v);
+        }
+    }
+
+public:
+    FastJSONParser(EvalState & state, std::string_view s)
+        : state(state)
+        , p(s.data())
+        , end(s.data() + s.size())
+    {
+    }
+
+    bool parse(Value & v)
+    {
+        if (!parseValue(v, 0))
+            return false;
+        skipSpace();
+        return p == end;
+    }
+};
+
 } // namespace
 
 void parseJSON(EvalState & state, const std::string_view & s_, Value & v)
 {
+    if (Value v2; FastJSONParser(state, s_).parse(v2)) {
+        v = v2;
+        return;
+    }
+
     JSONSax parser(state, v);
     bool res = json::sax_parse(s_, &parser);
     if (!res)
