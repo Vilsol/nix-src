@@ -571,6 +571,12 @@ private:
     const ref<boost::concurrent_flat_map<SourcePath, SourcePath>> importResolutionCache;
 
     /**
+     * The results of `copyPathToStore()`, which is called for the same few paths (such as the builder of `stdenv`) by
+     * most derivations. The flag says whether the path was really copied or only hashed.
+     */
+    const ref<boost::concurrent_flat_map<std::pair<SourcePath, bool>, StorePath>> copiedPaths;
+
+    /**
      * A cache from resolved paths to values.
      */
     const ref<boost::concurrent_flat_map<SourcePath, RootValue>> fileEvalCache;

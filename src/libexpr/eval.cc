@@ -474,6 +474,7 @@ EvalState::EvalState(
     , trylevel(0)
     , derivationCache(make_ref<decltype(derivationCache)::element_type>())
     , importResolutionCache(make_ref<decltype(importResolutionCache)::element_type>())
+    , copiedPaths(make_ref<decltype(copiedPaths)::element_type>())
     , fileEvalCache(make_ref<decltype(fileEvalCache)::element_type>())
     , positionToDocComment(make_ref<decltype(positionToDocComment)::element_type>())
     , lookupPathResolved(make_ref<decltype(lookupPathResolved)::element_type>())
@@ -1411,6 +1412,7 @@ void EvalState::evalFile(const SourcePath & path, Value & v, bool mustBeTrivial)
 void EvalState::resetFileCache()
 {
     importResolutionCache->clear();
+    copiedPaths->clear();
     fileEvalCache->clear();
     inputCache->clear();
     lookupPathResolved->clear();
@@ -3075,25 +3077,32 @@ StorePath EvalState::copyPathToStore(NixStringContext & context, const SourcePat
     /* Don't go on for long if a source can't be written. */
     asyncPathWriter->checkEnsuredPaths();
 
-    if (nix::isDerivation(path.path.abs()))
-        error<EvalError>("file names are not allowed to end in '%1%'", drvExtension).debugThrow();
+    auto mode = settings.isReadOnly() ? FetchMode::DryRun : FetchMode::Copy;
+    std::pair key{path, mode == FetchMode::Copy};
+    auto dstPath = getConcurrent(*copiedPaths, key);
 
-    waitForPath(path);
+    if (!dstPath) {
+        if (nix::isDerivation(path.path.abs()))
+            error<EvalError>("file names are not allowed to end in '%1%'", drvExtension).debugThrow();
 
-    auto dstPath = fetchToStore(
-        fetchSettings,
-        *store,
-        path.resolveSymlinks(SymlinkResolution::Ancestors),
-        settings.isReadOnly() ? FetchMode::DryRun : FetchMode::Copy,
-        computeBaseName(path, pos),
-        ContentAddressMethod::Raw::NixArchive,
-        nullptr,
-        repair,
-        &*asyncPathWriter);
-    allowPath(dstPath);
+        waitForPath(path);
 
-    context.insert(NixStringContextElem::Opaque{.path = dstPath});
-    return dstPath;
+        dstPath = fetchToStore(
+            fetchSettings,
+            *store,
+            path.resolveSymlinks(SymlinkResolution::Ancestors),
+            mode,
+            computeBaseName(path, pos),
+            ContentAddressMethod::Raw::NixArchive,
+            nullptr,
+            repair,
+            &*asyncPathWriter);
+        allowPath(*dstPath);
+        copiedPaths->emplace(std::move(key), *dstPath);
+    }
+
+    context.insert(NixStringContextElem::Opaque{.path = *dstPath});
+    return *std::move(dstPath);
 }
 
 SourcePath EvalState::coerceToPath(const PosIdx pos, Value & v, NixStringContext & context, std::string_view errorCtx)
@@ -3973,6 +3982,7 @@ void EvalState::waitForSources()
         asyncPathWriter->waitForEnsuredPaths();
     } catch (...) {
         /* Whoever needs these paths later has to add them again. */
+        copiedPaths->clear();
         derivationCache->clear();
         throw;
     }
