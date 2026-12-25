@@ -5299,9 +5299,20 @@ static void prim_replaceStrings(EvalState & state, CallSite callSite, Value * co
     auto s = state.forceString(
         *args[2], context, noPos, "while evaluating the third argument passed to builtins.replaceStrings");
 
+    /* The characters that a match can start with. An empty string matches everywhere. */
+    std::array<bool, 256> canStart;
+    canStart.fill(std::ranges::any_of(from, [](auto & f) { return f.empty(); }));
+    for (auto & f : from)
+        if (!f.empty())
+            canStart[(unsigned char) f[0]] = true;
+
     std::string res;
     // Loops one past last character to handle the case where 'from' contains an empty string.
     for (size_t p = 0; p <= s.size();) {
+        auto next = std::find_if(s.begin() + p, s.end(), [&](unsigned char c) { return canStart[c]; });
+        res.append(s.begin() + p, next);
+        p = next - s.begin();
+
         bool found = false;
         auto i = from.begin();
         auto j = to.begin();
