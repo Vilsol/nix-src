@@ -4,6 +4,7 @@
 #include "nix/store/globals.hh"
 #include "nix/expr/primops.hh"
 #include "nix/util/current-process.hh"
+#include "nix/util/finally.hh"
 
 #include <boost/context/fiber.hpp>
 #include <boost/context/protected_fixedsize_stack.hpp>
@@ -21,6 +22,7 @@
 #endif
 
 #include <boost/unordered/concurrent_flat_set.hpp>
+#include <boost/unordered/unordered_flat_map.hpp>
 
 namespace nix {
 
@@ -833,6 +835,13 @@ static WaiterDomain & getWaiterDomain(detail::ValueBase & v)
 }
 
 /**
+ * Which value each waiting thread or fiber (by `myEvalThreadId`) is
+ * waiting for. Used to detect cycles between them. May be locked while
+ * holding a waiter domain lock, but not the other way around.
+ */
+static Sync<boost::unordered_flat_map<uint32_t, const ValueStorage<sizeof(void *)> *>> waitGraph;
+
+/**
  * Suspend the current fiber until `v` is finished. Must be called with
  * `lk` holding the domain's mutex and `v` in the "awaited" state. On
  * return, the fiber has been resumed (by its owner thread, after other
@@ -936,11 +945,39 @@ ValueStorage<sizeof(void *)>::waitOnThunk(EvalState & state, PackedPointer expec
         }
     }
 
+    /* Whether the evaluation of this value is waiting, directly or
+       through others, for a value that we are evaluating. Since a
+       thread only waits for what its innermost value needs, this means
+       that the value depends on itself. If not, register what we're
+       waiting for: whoever closes a cycle later is going to notice. */
+    auto isRecursive = [&]() {
+        if (threadId == myEvalThreadId)
+            return true;
+        auto waiting(waitGraph.lock());
+        auto owner = threadId;
+        while (true) {
+            auto i = waiting->find(owner);
+            if (i == waiting->end())
+                break;
+            auto p0_ = i->second->p0Atomic().load(std::memory_order_acquire);
+            auto pd = static_cast<PrimaryDiscriminator>(p0_ & discriminatorMask);
+            if (pd != pdPending && pd != pdAwaited)
+                break;
+            owner = p0_ >> discriminatorBits;
+            if (owner == myEvalThreadId)
+                return true;
+        }
+        waiting->emplace(myEvalThreadId, this);
+        return false;
+    };
+
     /* Wait for another thread to finish this value. */
-    if (threadId == myEvalThreadId)
+    if (isRecursive())
         state.error<InfiniteRecursionError>((Value *) this, "infinite recursion encountered")
             .atPos(((Value &) *this).determinePos(noPos))
             .debugThrow();
+
+    Finally doneWaiting([]() { waitGraph.lock()->erase(myEvalThreadId); });
 
     state.nrThunksAwaitedSlow++;
     state.maxWaiting.update(++state.currentlyWaiting);

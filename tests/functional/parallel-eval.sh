@@ -45,3 +45,23 @@ expectStderr 1 nix eval --eval-cores 4 --json --file "$TEST_ROOT/select-dynamic-
 if [[ $(uname -ms) = "Linux x86_64" ]]; then
     expectStderr 1 nix eval --eval-cores 4 --max-call-depth 10000000 --json --file ./fiber-stack-overflow.nix | grepQuiet "stack overflow (possible infinite recursion)"
 fi
+
+# The main thread and a worker get into a cycle from different ends. Each
+# of them waits for a value that the other one is evaluating, which must
+# be noticed.
+cat > "$TEST_ROOT/cycle.nix" <<'NIX'
+let
+  slow = n: toString (builtins.foldl' (a: b: a + b) 0 (builtins.genList (x: x) n));
+  x = "${slow 300000}${y}";
+  y = "${slow 300000}${x}";
+in
+derivation {
+  name = "cycle";
+  system = "x86_64-linux";
+  builder = "/bin/sh";
+  a = x;
+  z = y;
+}
+NIX
+
+expectStderr 1 timeout 60 nix eval --eval-cores 4 --raw --file "$TEST_ROOT/cycle.nix" drvPath | grepQuiet "infinite recursion encountered"
