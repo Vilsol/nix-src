@@ -454,7 +454,10 @@ ParserState::stripIndentation(const PosIdx pos, std::span<std::pair<PosIdx, std:
                     if (curIndent < minIndent)
                         minIndent = curIndent;
                 }
-            } else if (str->p[j] == '\n') {
+            } else {
+                j = std::string_view(*str).find('\n', j);
+                if (j == std::string_view::npos)
+                    break;
                 atStartOfLine = true;
                 curIndent = 0;
             }
@@ -474,6 +477,7 @@ ParserState::stripIndentation(const PosIdx pos, std::span<std::pair<PosIdx, std:
     };
     const auto trimString = [&](const StringToken & t) {
         std::string s2;
+        s2.reserve(t.l);
         for (size_t j = 0; j < t.l; ++j) {
             if (atStartOfLine) {
                 if (t.p[j] == ' ') {
@@ -488,9 +492,12 @@ ParserState::stripIndentation(const PosIdx pos, std::span<std::pair<PosIdx, std:
                     s2 += t.p[j];
                 }
             } else {
-                s2 += t.p[j];
-                if (t.p[j] == '\n')
-                    atStartOfLine = true;
+                auto end = std::string_view(t).find('\n', j);
+                atStartOfLine = end != std::string_view::npos;
+                if (!atStartOfLine)
+                    end = t.l - 1;
+                s2.append(t.p + j, end + 1 - j);
+                j = end;
             }
         }
 
