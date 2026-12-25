@@ -388,4 +388,54 @@ TEST_F(LocalStorePathInfoCacheTest, addSignaturesToInvalidPath)
 
 #endif
 
+/* Tests that `addMultipleToStore()` only registers what it has verified, since the daemon calls it for any client. */
+class LocalStoreAddMultipleTest : public LocalStorePathInfoCacheTest
+{
+protected:
+    const std::string nar = [] {
+        StringSink sink;
+        dumpString("contents", sink);
+        return std::move(sink.s);
+    }();
+
+    const Hash narHash = hashString(HashAlgorithm::SHA256, nar);
+    const Hash falseHash = hashString(HashAlgorithm::SHA256, "something else");
+
+    using Entry = std::pair<Hash, StorePathSet>;
+
+    void add(const std::vector<Entry> & entries)
+    {
+        Store::PathsSource paths;
+        for (auto & [hash, references] : entries) {
+            ValidPathInfo info{path, UnkeyedValidPathInfo(*store, hash)};
+            info.narSize = nar.size();
+            info.references = references;
+            paths.emplace_back(std::move(info), std::make_unique<StringSource>(nar));
+        }
+        Activity act(*logger, lvlDebug, actUnknown);
+        store->addMultipleToStore(std::move(paths), act, NoRepair, NoCheckSigs);
+    }
+};
+
+TEST_F(LocalStoreAddMultipleTest, repeatedPath)
+{
+    std::vector<Entry> entries(20, {narHash, {}});
+    entries.emplace_back(falseHash, StorePathSet{});
+    add(entries);
+    EXPECT_EQ(store->queryPathInfo(path)->narHash, narHash);
+}
+
+TEST_F(LocalStoreAddMultipleTest, reusesOnlyWhatWasVerified)
+{
+    /* The path is unpacked, but can't be registered. */
+    EXPECT_THROW(add({{narHash, {StorePath{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-missing"}}}}), InvalidPath);
+    ASSERT_TRUE(pathExists(store->toRealPath(path)));
+
+    EXPECT_THROW(add({{falseHash, {}}}), HashMismatchError);
+    EXPECT_FALSE(store->isValidPath(path));
+
+    add({{narHash, {}}});
+    EXPECT_EQ(store->queryPathInfo(path)->narHash, narHash);
+}
+
 } // namespace nix

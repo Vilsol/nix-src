@@ -1378,6 +1378,7 @@ void LocalStore::addMultipleToStore(
        (stage C). */
     std::set<std::filesystem::path> pathsToLock;
     std::vector<PathWithSource *> maybeToWrite;
+    StorePathSet seen;
 
     for (auto & item : pathsToCopy) {
         auto & info = item.first;
@@ -1385,6 +1386,14 @@ void LocalStore::addMultipleToStore(
         if (checkSigs && pathInfoIsUntrusted(info))
             throw Error(
                 "cannot add path '%s' because it lacks a signature by a trusted key", printStorePath(info.path));
+
+        /* As when they are added one by one, only the first entry for a path counts. The threads below would get in
+           each other's way otherwise, and could register one entry with the contents of another. */
+        if (!seen.insert(info.path).second) {
+            nrDone++;
+            showProgress();
+            continue;
+        }
 
         addTempRoot(info.path);
 
@@ -1467,17 +1476,21 @@ void LocalStore::addMultipleToStore(
 
                Note that GC will delete the marker before the path itself,
                so if the marker and the path both exists, the contents of
-               the path are correct. */
+               the path have the hash and the size in the marker. An
+               untrusted client may claim others this time, so compare
+               them. */
             auto realPath = toRealPath(info.path);
             auto unpackedMarker = unpackedMarkerFor(realPath);
+            auto verified = fmt("%s %d\n", info.narHash.to_string(HashFormat::SRI, true), info.narSize);
 
-            if (!repair && existsAndIsOwnedBySelf(unpackedMarker) && existsAndIsOwnedBySelf(realPath)) {
+            if (!repair && existsAndIsOwnedBySelf(unpackedMarker) && existsAndIsOwnedBySelf(realPath)
+                && readFile(unpackedMarker) == verified) {
                 notice("reusing previously unpacked path at '%s'", printStorePath(info.path));
                 act.setExpected(actCopyPath, bytesExpected -= info.narSize);
             } else {
                 doAddToStore(info, *source, repair);
                 /* The path has been unpacked, so mark it as such. */
-                writeFile(unpackedMarker, "");
+                writeFile(unpackedMarker, verified);
             }
 
             nrDone++;
