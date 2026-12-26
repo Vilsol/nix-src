@@ -839,6 +839,11 @@ struct LocalBuildingStore : BuildingStore
     {
         return &localStore;
     }
+
+    void deleteInBackground(std::filesystem::path path) override
+    {
+        localStore.deleteInBackground(std::move(path));
+    }
 };
 
 } // namespace

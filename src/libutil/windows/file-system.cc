@@ -113,7 +113,7 @@ void deletePath(const std::filesystem::path & path)
         throw SysError(ec.default_error_condition().value(), "recursively deleting %1%", PathFmt(path));
 }
 
-void deletePath(const std::filesystem::path & path, uint64_t & bytesFreed)
+void deletePath(const std::filesystem::path & path, uint64_t & bytesFreed, bool allowInterrupts)
 {
     bytesFreed = 0;
     deletePath(path);

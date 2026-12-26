@@ -7,6 +7,7 @@
 #include "nix/store/store-api.hh"
 #include "nix/store/derivations.hh"
 #include "nix/store/local-fs-store.hh"
+#include "nix/store/local-store.hh"
 #include "nix/util/finally.hh"
 #include "nix/expr/eval.hh"
 #include "nix/util/util.hh"
@@ -35,6 +36,9 @@ void execProgramInStore(
     /* We're about to exec, so end and export any telemetry. */
     logger->stop();
     logger->flush();
+
+    if (auto localStore = store.dynamic_pointer_cast<LocalStore>())
+        localStore->finishDeletions();
 
     if (env)
         replaceEnv(*env);

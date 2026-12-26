@@ -393,6 +393,15 @@ struct BuildingStore : StoreDirConfig
         return nullptr;
     }
 
+    /**
+     * Delete something nobody has to wait for, at the latest before
+     * the store is closed.
+     */
+    virtual void deleteInBackground(std::filesystem::path path)
+    {
+        deletePath(path);
+    }
+
     std::filesystem::path toRealPath(const StorePath & storePath) const
     {
         return getRealStoreDir() / std::string(storePath.to_string());

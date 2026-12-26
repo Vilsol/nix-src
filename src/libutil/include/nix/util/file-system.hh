@@ -308,7 +308,7 @@ void deletePath(const std::filesystem::path & path);
  *                        been reclaimed. Initialised to zero internally, so
  *                        the caller doesn't need to initialise it.
  */
-void deletePath(const std::filesystem::path & path, uint64_t & bytesFreed);
+void deletePath(const std::filesystem::path & path, uint64_t & bytesFreed, bool allowInterrupts = true);
 
 /**
  * Create a directory and all its parents, if necessary.

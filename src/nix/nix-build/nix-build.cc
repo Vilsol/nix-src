@@ -14,6 +14,7 @@
 #include "nix/store/derivation-options.hh"
 #include "nix/store/store-open.hh"
 #include "nix/store/local-fs-store.hh"
+#include "nix/store/local-store.hh"
 #include "nix/store/globals.hh"
 #include "nix/store/realisation.hh"
 #include "nix/store/derivations.hh"
@@ -664,6 +665,8 @@ static void main_nix_build(int argc, char ** argv)
         auto argPtrs = stringsToCharPtrs(args);
 
         state->flushParseCache();
+        if (auto localStore = store.dynamic_pointer_cast<LocalStore>())
+            localStore->finishDeletions();
 
         restoreProcessContext();
 

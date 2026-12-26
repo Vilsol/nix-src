@@ -177,9 +177,11 @@ static void _deletePath(
     const std::filesystem::path & path,
     uint64_t & bytesFreed,
     std::exception_ptr & ex,
-    bool forceDontChmod MOUNTEDPATHS_PARAM)
+    bool forceDontChmod,
+    bool allowInterrupts MOUNTEDPATHS_PARAM)
 {
-    checkInterrupt();
+    if (allowInterrupts)
+        checkInterrupt();
 #ifdef __FreeBSD__
     // In case of emergency (unmount fails for some reason) not recurse into mountpoints.
     // This prevents us from tearing up the nullfs-mounted nix store.
@@ -242,11 +244,12 @@ static void _deletePath(
 
         struct dirent * dirent;
         while (errno = 0, dirent = readdir(dir.get())) { /* sic */
-            checkInterrupt();
+            if (allowInterrupts)
+                checkInterrupt();
             std::string childName = dirent->d_name;
             if (childName == "." || childName == "..")
                 continue;
-            _deletePath(dirfd(dir.get()), path / childName, bytesFreed, ex, forceDontChmod MOUNTEDPATHS_ARG);
+            _deletePath(dirfd(dir.get()), path / childName, bytesFreed, ex, forceDontChmod, allowInterrupts MOUNTEDPATHS_ARG);
         }
         if (errno)
             throw SysError("reading directory %1%", PathFmt(path));
@@ -267,7 +270,7 @@ static void _deletePath(
     }
 }
 
-static void _deletePath(const std::filesystem::path & path, uint64_t & bytesFreed MOUNTEDPATHS_PARAM)
+static void _deletePath(const std::filesystem::path & path, uint64_t & bytesFreed, bool allowInterrupts MOUNTEDPATHS_PARAM)
 {
     assert(path.is_absolute());
     auto parentDirPath = path.parent_path();
@@ -304,7 +307,7 @@ static void _deletePath(const std::filesystem::path & path, uint64_t & bytesFree
         forceDontChmod = caps[CAP_TO_INDEX(CAP_DAC_OVERRIDE)].effective & CAP_TO_MASK(CAP_DAC_OVERRIDE);
 #endif
 
-    _deletePath(dirfd.get(), path, bytesFreed, ex, forceDontChmod MOUNTEDPATHS_ARG);
+    _deletePath(dirfd.get(), path, bytesFreed, ex, forceDontChmod, allowInterrupts MOUNTEDPATHS_ARG);
 
     if (ex)
         std::rethrow_exception(ex);
@@ -316,7 +319,7 @@ void deletePath(const std::filesystem::path & path)
     deletePath(path, dummy);
 }
 
-void deletePath(const std::filesystem::path & path, uint64_t & bytesFreed)
+void deletePath(const std::filesystem::path & path, uint64_t & bytesFreed, bool allowInterrupts)
 {
     bytesFreed = 0;
 #ifdef __FreeBSD__
@@ -331,7 +334,7 @@ void deletePath(const std::filesystem::path & path, uint64_t & bytesFreed)
         mountedPaths.emplace(mntbuf[i].f_mntonname);
     }
 #endif
-    _deletePath(path, bytesFreed MOUNTEDPATHS_ARG);
+    _deletePath(path, bytesFreed, allowInterrupts MOUNTEDPATHS_ARG);
 }
 
 void chown(const std::filesystem::path & path, uid_t owner, gid_t group)

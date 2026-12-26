@@ -101,7 +101,21 @@ void ChrootDerivationBuilder::cleanupBuild(bool force)
                 std::filesystem::rename(chrootPath, p);
         }
 
-    autoDelChroot.reset(); /* this runs the destructor */
+    /* Deleting the mount points of thousands of inputs takes a while.
+       Move the directory out of the way of another build of this
+       derivation, then don't wait for it. */
+    if (autoDelChroot) {
+        static std::atomic<uint64_t> counter{0};
+        auto trash = autoDelChroot->path();
+        trash += fmt("-%d-%d", getpid(), counter++);
+        std::error_code ec;
+        std::filesystem::rename(autoDelChroot->path(), trash, ec);
+        if (!ec) {
+            autoDelChroot->cancel();
+            store->deleteInBackground(std::move(trash));
+        }
+        autoDelChroot.reset(); /* this runs the destructor */
+    }
 }
 
 std::pair<std::filesystem::path, std::filesystem::path>

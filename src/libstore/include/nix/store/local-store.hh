@@ -472,6 +472,18 @@ public:
      */
     void optimisePath(const std::filesystem::path & path, RepairFlag repair);
 
+    /**
+     * Let another thread delete something that nobody has to wait for,
+     * except for the destructor.
+     */
+    void deleteInBackground(std::filesystem::path path);
+
+    /**
+     * Wait for that. Necessary before `exec()`, where the
+     * destructor doesn't run.
+     */
+    void finishDeletions();
+
     bool verifyStore(bool checkContents, RepairFlag repair) override;
 
 protected:
@@ -553,6 +565,17 @@ protected:
         bool & errors);
 
 private:
+
+    struct Trash
+    {
+        std::list<std::filesystem::path> paths;
+        std::thread thread;
+        bool quit = false;
+    };
+
+    Sync<Trash> _trash;
+
+    std::condition_variable trashCV;
 
     /**
      * Retrieve the current version of the database schema.
