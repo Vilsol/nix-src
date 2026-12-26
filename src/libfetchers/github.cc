@@ -1,9 +1,11 @@
 #include "nix/store/filetransfer.hh"
 #include "nix/fetchers/cache.hh"
 #include "nix/store/store-api.hh"
+#include "nix/store/pathlocks.hh"
 #include "nix/util/types.hh"
 #include "nix/util/url-parts.hh"
 #include "nix/util/git.hh"
+#include "nix/util/users.hh"
 #include "nix/fetchers/fetchers.hh"
 #include "nix/fetchers/fetch-settings.hh"
 #include "nix/fetchers/tarball.hh"
@@ -284,20 +286,34 @@ struct GitArchiveInputScheme : InputScheme
         Cache::Key treeHashKey{"gitRevToTreeHash", {{"rev", rev->gitRev()}}};
         Cache::Key lastModifiedKey{"gitRevToLastModified", {{"rev", rev->gitRev()}}};
 
-        if (auto treeHashAttrs = cache->lookup(treeHashKey)) {
-            if (auto lastModifiedAttrs = cache->lookup(lastModifiedKey)) {
-                auto treeHash = getRevAttr(*treeHashAttrs, "treeHash");
-                auto lastModified = getIntAttr(*lastModifiedAttrs, "lastModified");
-                if (settings.getTarballCache()->hasTree(treeHash))
-                    return {
-                        {std::move(input), TarballInfo{.treeHash = treeHash, .lastModified = (time_t) lastModified}}};
-                else
-                    debug("Git tree with hash '%s' has disappeared from the cache, refetching...", treeHash.gitRev());
+        auto lookupTree = [&]() -> std::optional<TarballInfo> {
+            if (auto treeHashAttrs = cache->lookup(treeHashKey)) {
+                if (auto lastModifiedAttrs = cache->lookup(lastModifiedKey)) {
+                    auto treeHash = getRevAttr(*treeHashAttrs, "treeHash");
+                    auto lastModified = getIntAttr(*lastModifiedAttrs, "lastModified");
+                    if (settings.getTarballCache()->hasTree(treeHash))
+                        return TarballInfo{.treeHash = treeHash, .lastModified = (time_t) lastModified};
+                    else
+                        debug(
+                            "Git tree with hash '%s' has disappeared from the cache, refetching...", treeHash.gitRev());
+                }
             }
-        }
+            return std::nullopt;
+        };
+
+        if (auto info = lookupTree())
+            return {{std::move(input), *info}};
 
         if (fastOnly)
             return std::nullopt;
+
+        /* The same revision may be on its way already under another name, e.g. that of a branch. */
+        auto lockFilePath = getCacheDir() / "fetcher-locks" / ("rev-" + rev->gitRev());
+        createDirs(lockFilePath.parent_path());
+        PathLocks lock({lockFilePath});
+        lock.setDeletion(true);
+        if (auto info = lookupTree())
+            return {{std::move(input), *info}};
 
         /* Stream the tarball into the tarball cache. */
         auto url = getDownloadUrl(settings, input);
