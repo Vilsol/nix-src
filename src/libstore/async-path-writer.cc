@@ -10,6 +10,7 @@
 #include <atomic>
 #include <thread>
 #include <future>
+#include <span>
 
 namespace nix {
 
@@ -49,9 +50,17 @@ struct AsyncPathWriterImpl : AsyncPathWriter
         /* The first error that concerns `ensurePath()`. */
         std::exception_ptr ensureError;
         bool quit = false;
+        /* Whether somebody waits for a queued path. */
+        bool urgent = false;
     };
 
     static constexpr uint64_t maxSize = 64 * 1024 * 1024;
+
+    /* Paths are written when there are so many of them, or after this
+       time. Each batch costs a daemon several calls, however small it
+       is. */
+    static constexpr size_t batchSize = 128;
+    static constexpr std::chrono::milliseconds batchDelay{10};
 
     Sync<State> state_;
 
@@ -82,16 +91,20 @@ struct AsyncPathWriterImpl : AsyncPathWriter
 
             while (true) {
                 std::vector<Item> items;
-                uint64_t batchEnd, batchSize;
+                uint64_t batchEnd, batchBytes;
 
                 {
                     auto state(state_.lock());
                     state.wait(wakeupCV, [&] { return state->quit || !state->items.empty(); });
                     if (state->items.empty())
                         return;
+                    state.wait_for(wakeupCV, batchDelay, [&] {
+                        return state->quit || state->urgent || state->items.size() >= batchSize;
+                    });
+                    state->urgent = false;
                     std::swap(items, state->items);
                     batchEnd = state->queued;
-                    batchSize = state->size;
+                    batchBytes = state->size;
                 }
 
                 std::exception_ptr error;
@@ -111,8 +124,13 @@ struct AsyncPathWriterImpl : AsyncPathWriter
                     if (!firstError)
                         firstError = std::current_exception();
                     error = ensured ? firstError : std::current_exception();
-                    for (auto & item : items)
-                        item.promise.set_exception(error);
+                    /* One that can't be written must not take the others with it. */
+                    bool retry = ensured && isRefusal(std::current_exception());
+                    if (retry && items.size() > 1) {
+                        writeHalves(items, retry, error);
+                    } else
+                        for (auto & item : items)
+                            item.promise.set_exception(error);
                 }
 
                 {
@@ -120,7 +138,7 @@ struct AsyncPathWriterImpl : AsyncPathWriter
                     state->written = batchEnd;
                     for (auto & item : items)
                         state->contents.erase(item.storePath);
-                    state->size -= batchSize;
+                    state->size -= batchBytes;
                     if (error && !state->error)
                         state->error = error;
                     if (error && !ensured && !state->ensureError
@@ -215,9 +233,24 @@ struct AsyncPathWriterImpl : AsyncPathWriter
 
         state.futures.emplace(item.storePath, item.promise.get_future());
         nrPending++;
+        /* A source may be big, or somebody waits for it soon. */
+        if (item.add)
+            state.urgent = true;
         state.items.push_back(std::move(item));
         state.queued++;
-        wakeupCV.notify_all();
+        if (state.urgent || state.items.size() == 1 || state.items.size() == batchSize)
+            wakeupCV.notify_all();
+    }
+
+    /**
+     * Don't let the worker thread wait for more items.
+     */
+    void hurry(State & state)
+    {
+        if (!state.items.empty() && !state.urgent) {
+            state.urgent = true;
+            wakeupCV.notify_all();
+        }
     }
 
     void ensurePath(
@@ -269,6 +302,7 @@ struct AsyncPathWriterImpl : AsyncPathWriter
             auto i = state->futures.find(path);
             if (i == state->futures.end())
                 return;
+            hurry(*state);
             i->second;
         });
         future.get();
@@ -281,6 +315,7 @@ struct AsyncPathWriterImpl : AsyncPathWriter
            can't be starved. */
         auto state(state_.lock());
         auto target = state->queued;
+        hurry(*state);
         state.wait(writtenCV, [&] { return state->written >= target; });
         if (auto error = std::exchange(state->error, nullptr))
             std::rethrow_exception(error);
@@ -290,6 +325,7 @@ struct AsyncPathWriterImpl : AsyncPathWriter
     {
         auto state(state_.lock());
         auto target = state->queued;
+        hurry(*state);
         state.wait(writtenCV, [&] { return state->written >= target; });
         if (auto error = std::exchange(state->ensureError, nullptr)) {
             ensureFailed = false;
@@ -306,7 +342,50 @@ struct AsyncPathWriterImpl : AsyncPathWriter
                 std::rethrow_exception(error);
     }
 
-    void writePaths(const std::vector<Item> & items, bool & ensured)
+    /**
+     * Whether the store has refused something, as opposed to errors that would happen again with anything else: the
+     * user has interrupted us, the connection to the daemon is gone, or the disk is full.
+     */
+    static bool isRefusal(std::exception_ptr error)
+    {
+        try {
+            std::rethrow_exception(error);
+        } catch (Interrupted &) {
+        } catch (EndOfFile &) {
+        } catch (SystemError &) {
+        } catch (...) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Write as much as possible of `items`, which couldn't be written together.
+     */
+    void writeHalves(std::span<Item> items, bool & retry, const std::exception_ptr & error)
+    {
+        auto n = items.size() / 2;
+        for (auto half : {items.first(n), items.subspan(n)}) {
+            if (retry)
+                try {
+                    bool ensured;
+                    writePaths(half, ensured);
+                    for (auto & item : half)
+                        item.promise.set_value();
+                    nrPending -= half.size();
+                    continue;
+                } catch (...) {
+                    retry = isRefusal(std::current_exception());
+                }
+            if (retry && half.size() > 1)
+                writeHalves(half, retry, error);
+            else
+                for (auto & item : half)
+                    item.promise.set_exception(error);
+        }
+    }
+
+    void writePaths(std::span<const Item> items, bool & ensured)
     {
         /* Filter out the paths that the store already has. Add temp
            roots first so that a path found to be valid cannot be
