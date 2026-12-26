@@ -1,48 +1,25 @@
 > [!NOTE]
-> This is an **unofficial fork** of [Determinate Nix](https://github.com/DeterminateSystems/nix-src) 3.26.0 that evaluates faster. It is not
-> affiliated with Determinate Systems. Please report problems with it here, not there.
+> This is an **unofficial fork** of [Determinate Nix](https://github.com/DeterminateSystems/nix-src) 3.26.0 that makes everyday work with
+> NixOS faster. It is not affiliated with Determinate Systems. Please report problems with it here, not there.
 >
-> Evaluating one NixOS desktop configuration, 8 threads, Ryzen 5 7600X, warm caches:
+> | | Nix 2.36.1 | Determinate Nix 3.26.0 | This fork |
+> |---|---|---|---|
+> | `nix flake update` with 24 inputs | 40 s | 34 s | **8 s** |
+> | Change a setting until the new system runs | 22 s | 12 s | **7 s** |
+> | Add a package until the new system runs | 28 s | 17 s | **10 s** |
+> | Evaluate the configuration | 16 s | 5.6 s | **2.7 s** |
 >
-> | | Time (median) | Instructions |
-> |---|---|---|
-> | Determinate Nix 3.26.0 | 6.4 s | 147 billion |
-> | This fork | 4.0 s | 76 billion |
-> | This fork, built with a recorded compiler profile | 3.6-3.9 s | 64 billion |
+> <sub>Medians for one NixOS desktop configuration on 3 cores of a Ryzen 5 7600X, with `eval-cores = 8` (Nix 2.36.1 only has one thread) and
+> this fork built with a recorded compiler profile. "Until the new system runs" is `nix build` plus 3.4 s for the activation, which is the
+> same for all. The update was measured with recorded answers from GitHub.</sub>
 >
-> It needs about 20% less memory for that. Set `eval-cores = 8` (or 0 for all), the default is one thread.
+> **How:** evaluation takes a third of the work, flake inputs are fetched at the same time, and the daemon, sandboxes and finished builds
+> don't repeat work. The commits have the details.
 >
-> **What is different:** derivations are written without intermediate steps and repeated ones are recognised, attribute sets share more, the
-> parser, JSON and regular expressions are faster, sources are added to the store in the background, binary caches are asked at the same time,
-> and threads that wait for each other in a circle are reported instead of hanging. See the commits for details and measurements.
+> **Good to know:** set `eval-cores`, the default is one thread. Evaluation gave the same results as 3.26.0 in all comparisons, and all
+> unit and functional tests pass. Not tested: macOS, S3 stores, file systems other than ext4. Some error traces and debug messages differ.
 >
-> **Since December 26, 2026:**
->
-> - Parsed files are kept in `~/.cache/nix/parse-cache-v1` (at most 256 MiB, setting `parse-cache-size`, 0 turns it off), and a flake is
->   evaluated while its source is still being sent to the daemon.
-> - The daemon keeps the hashes of derivations in a new table of its database, `DrvHashesV1`, instead of computing them again for every
->   connection. Other versions of Nix ignore the table. The first change after installing this version still takes the old time.
-> - Sandboxes with thousands of inputs are reused from build to build, and outputs are read once instead of three times.
-> - `nix flake update` fetches all inputs at the same time, with half as many requests to GitHub: 9.9 instead of 43.9 s for 24 inputs. It
->   needs more memory for that, up to 1 GB.
->
-> `nix build` of a NixOS desktop system after a change, compared with the version of this fork from December 25, 3 cores:
->
-> | Changed | Before | Now |
-> |---|---|---|
-> | nothing that matters | 2.6 s | 2.1 s |
-> | a variable | 4.9 s | 3.0 s |
-> | a service | 6.0 s | 3.8 s |
-> | a package | 9.8 s | 5.9 s |
->
-> **Tested:** 66,000 derivations of Nixpkgs and a NixOS configuration are the same as with 3.26.0, as are values and errors of some 10,000 random
-> programs. Unit and functional tests pass, also in a virtual machine
-> with Linux 6.1 and 6.18. Not tested: macOS, S3 stores, file systems other than ext4.
->
-> **Known differences:** errors about sources that can't be written come later. Calls through `mapAttrs` nest less deeply, which changes some
-> error traces and when `max-call-depth` is reached. Debug and trace output of internal steps can differ.
->
-> The changes were written with the help of AI.
+> Written with the help of AI.
 
 <p align="center">
   <a href="https://determinate.systems" target="_blank"><img src="https://raw.githubusercontent.com/determinatesystems/.github/main/.github/banner.jpg"></a>
