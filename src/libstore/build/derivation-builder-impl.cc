@@ -484,10 +484,19 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs(LocalStore & localStore)
             }
 
             {
-                HashResult narHashAndSize = hashPath(
-                    {makeFSSourceAccessor(actualPath), CanonPath::root},
-                    FileSerialisationMethod::NixArchive,
-                    HashAlgorithm::SHA256);
+                /* The files won't change after this. */
+                auto contents = canonicalise(
+                    outputName,
+                    actualPath,
+                    {
+#ifndef _WIN32
+                        // builder UIDs are already dealt with
+                        .uidRange = std::nullopt,
+#endif
+                        NIX_WHEN_SUPPORT_ACLS(localSettings.ignoredAcls)},
+                    !localStore.isValidPath(newInfo0.path));
+                HashResult narHashAndSize =
+                    hashPath(contents, FileSerialisationMethod::NixArchive, HashAlgorithm::SHA256);
                 newInfo0.narHash = narHashAndSize.hash;
                 newInfo0.narSize = narHashAndSize.numBytesDigested;
                 forgetContents(outputName);
@@ -576,21 +585,6 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs(LocalStore & localStore)
 
             },
             output->raw);
-
-        /* FIXME: set proper permissions in restorePath() so
-            we don't have to do another traversal. Input-addressed
-            outputs have not changed since the first one, except by
-            rewriteOutput(), which does this itself. */
-        if (!std::holds_alternative<DerivationOutput::InputAddressed>(output->raw))
-            canonicalisePathMetaData(
-                actualPath,
-                {
-#ifndef _WIN32
-                    // builder UIDs are already dealt with
-                    .uidRange = std::nullopt,
-#endif
-                    NIX_WHEN_SUPPORT_ACLS(localSettings.ignoredAcls)},
-                inodesSeen);
 
         /* Calculate where we'll move the output files. In the checking case we
            will leave leave them where they are, for now, rather than move to
