@@ -1003,9 +1003,17 @@ TEST_F(PrimOpTest, derivationStrictRepeated)
         (drv { a = 1; } != drv { a = 2; })
         (drv { outputs = [ "a" "b" ]; } != drv { outputs = [ "b" "a" ]; })
         (drv { name = "y"; outputs = [ "name" ]; } != drv { name = "z"; outputs = [ "name" ]; })
+        (drv { args = [ "a" "b" ]; } != drv { args = [ "a" ]; b = ""; })
+        (drv { args = [ "ab" ]; } != drv { args = [ "a" "b" ]; })
+        (drv { a = "b"; c = "d"; } != drv { a = "bc"; d = ""; })
+        (drv { a = "1"; __structuredAttrs = true; } != drv { a = "1"; })
+        (drv { a = 1; __structuredAttrs = true; } != drv { a = "1"; __structuredAttrs = true; })
+        (drv { a = null; __ignoreNulls = true; } == drv { __ignoreNulls = true; })
+        (drv { a = null; __ignoreNulls = true; } != drv { a = null; })
+        (let d = builtins.toFile "x" ""; in drv { a = d; } != drv { a = builtins.unsafeDiscardStringContext d; })
       ]
     )");
-    ASSERT_THAT(v, IsListOfSize(5));
+    ASSERT_THAT(v, IsListOfSize(13));
     for (auto elem : v.listView()) {
         state.forceValue(*elem, noPos);
         EXPECT_THAT(*elem, IsTrue());

@@ -660,11 +660,6 @@ std::string Instantiation::unparse()
     return renderer.unparse();
 }
 
-void Instantiation::unparse(Sink & sink)
-{
-    renderer.unparse(sink);
-}
-
 masked::MaskedHash Instantiation::hashInput()
 {
     return masked::hashInput(store, drv, [&] { return hashMasked(/*maskOutputs=*/false); });

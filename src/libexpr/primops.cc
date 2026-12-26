@@ -1561,9 +1561,30 @@ static void derivationStrictInternal(
 
     /* Check whether attributes should be passed as a JSON file. */
     using nlohmann::json;
-    /* The text of each member of the JSON object, by name. */
-    std::optional<std::map<std::string_view, std::string>> jsonMembers;
+    bool structuredAttrs = false;
     bool validJSON = true;
+
+    /* Everything that the result depends on, see `cacheKey` below. Each
+       part comes after its size. */
+    std::string inputs;
+    auto addSize = [&](size_t n) { inputs.append(reinterpret_cast<const char *>(&n), sizeof(n)); };
+    auto addInput = [&](std::string_view s) {
+        addSize(s.size());
+        inputs += s;
+    };
+
+    /* The variables of the environment, or the members of the JSON
+       object. */
+    struct Variable
+    {
+        std::string_view name;
+        /* Where the value, or the text of the member, is in `inputs`. */
+        size_t start, size;
+    };
+
+    std::vector<Variable> variables;
+    auto textOf = [&](const Variable & i) { return std::string_view(inputs).substr(i.start, i.size); };
+
     auto pos = v.determinePos(noPos);
     auto attr = attrs->get(state.s.structuredAttrs);
     if (attr
@@ -1572,7 +1593,7 @@ static void derivationStrictInternal(
             pos,
             "while evaluating the `__structuredAttrs` "
             "attribute passed to builtins.derivationStrict"))
-        jsonMembers.emplace();
+        structuredAttrs = true;
 
     /* Check whether null attributes should be ignored. */
     bool ignoreNulls = false;
@@ -1687,11 +1708,14 @@ static void derivationStrictInternal(
                command-line arguments to the builder. */
             case EvalState::s.args.getId():
                 state.forceList(*i->value, pos, context_below);
+                addInput(key);
+                addSize(i->value->listSize());
                 for (auto elem : i->value->listView()) {
                     auto s = state
                                  .coerceToString(
                                      pos, *elem, context, "while evaluating an element of the argument list", true)
                                  .toOwned();
+                    addInput(s);
                     drv.args.push_back(std::move(s));
                 }
                 break;
@@ -1711,15 +1735,19 @@ static void derivationStrictInternal(
                         provenance =
                             std::make_shared<const DerivationProvenance>(provenance, make_ref<nlohmann::json>(obj));
                     }
-                } else if (jsonMembers) {
+                } else if (structuredAttrs) {
 
                     if (i->name == state.s.structuredAttrs)
                         continue;
 
-                    auto & member = (*jsonMembers)[key];
-                    validJSON &= printJSONString(member, key);
-                    member += ':';
-                    validJSON &= printValueAsJSON(state, true, *i->value, pos, member, context);
+                    addSize(0);
+                    auto start = inputs.size();
+                    validJSON &= printJSONString(inputs, key);
+                    inputs += ':';
+                    validJSON &= printValueAsJSON(state, true, *i->value, pos, inputs, context);
+                    auto size = inputs.size() - start;
+                    std::memcpy(inputs.data() + start - sizeof(size), &size, sizeof(size));
+                    variables.push_back({key, start, size});
 
                     switch (i->name.getId()) {
                     case EvalState::s.builder.getId():
@@ -1782,15 +1810,17 @@ static void derivationStrictInternal(
                     }
 
                 } else {
-                    auto s = state.coerceToString(noPos, *i->value, context, context_below, true).toOwned();
+                    auto s = state.coerceToString(noPos, *i->value, context, context_below, true);
+                    addInput(key);
+                    addInput(*s);
 
                     if (i->name == state.s.json) {
                         warnAttr(HintFmt(
                             "setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. Set '__structuredAttrs = true' instead."));
-                        drv.structuredAttrs = StructuredAttrs::parse(s);
+                        drv.structuredAttrs = StructuredAttrs::parse(*s);
                     } else {
-                        /* Few of them are needed again, so don't copy all. */
-                        const auto & value = drv.env.emplace(key, std::move(s)).first->second;
+                        const std::string_view value = *s;
+                        variables.push_back({key, inputs.size() - value.size(), value.size()});
 
                         /* Re-interpret the attribute's value as a list of
                            strings.
@@ -1848,29 +1878,76 @@ static void derivationStrictInternal(
         }
     }
 
-    if (jsonMembers) {
+    /* The rest is a function of these inputs: all attributes that have
+       an effect, the name, and the context of all strings. The order of
+       the attributes is the same for the same names. The size of the
+       part with the attributes comes last, so that no two derivations
+       have the same `inputs`.
+
+       Exceptions are derivations that may cause a warning each time: an
+       empty hash, paths without a proper context
+       (`NixStringContextElem::Path`), and an `exportReferencesGraph` of
+       the wrong type. */
+    std::optional<Hash> cacheKey;
+    if (validJSON && !(outputHash && outputHash->empty()) && !drv.structuredAttrs
+        && !(structuredAttrs && std::ranges::contains(variables, "exportReferencesGraph", &Variable::name))) {
+        auto attrsSize = inputs.size();
+        addInput(drvName);
+        for (auto flag : {structuredAttrs, contentAddressed, isImpure})
+            inputs += flag ? '1' : '0';
+        bool hasPath = false;
+        for (auto & c : context) {
+            hasPath |= std::holds_alternative<NixStringContextElem::Path>(c.raw);
+            addInput(c.to_string());
+        }
+        addSize(attrsSize);
+        if (!hasPath)
+            cacheKey = hashString(HashAlgorithm::SHA256, inputs);
+    }
+
+    if (cacheKey) {
+        Value * known = nullptr;
+        state.derivationCache->cvisit(*cacheKey, [&](auto & i) { known = *i.second; });
+        if (known) {
+            /* Don't share the set, since printing shows shared ones as `«repeated»`. */
+            auto attrs = state.buildBindings(known->attrs()->size());
+            for (auto & i : *known->attrs())
+                attrs.insert(i);
+            v.mkAttrs(attrs.alreadySorted());
+            printMsg(
+                lvlChatty,
+                "instantiated '%1%' -> '%2%'",
+                drvName,
+                v.attrs()->get(state.s.drvPath)->value->string_view());
+            return;
+        }
+    }
+
+    std::ranges::sort(variables, {}, &Variable::name);
+
+    if (structuredAttrs) {
         /* The only other way `drv.structuredAttrs` can be set is when
-           `jsonMembers` is not set. */
+           `structuredAttrs` is not set. */
         assert(!drv.structuredAttrs);
-        auto & tree = drv.structuredAttrs.emplace().structuredAttrs;
+        drv.structuredAttrs.emplace();
         if (validJSON) {
-            /* Below we only need the text and the derivation options, so
-               don't build a tree of the rest. */
             auto & text = drv.structuredAttrs->verbatim.emplace("{");
-            for (auto & [name, member] : *jsonMembers) {
-                if (isStructuredOption(name))
-                    tree.emplace(name, json::parse(std::string_view(member).substr(name.size() + 3)));
+            text.reserve(inputs.size());
+            for (auto & i : variables) {
                 if (text.size() > 1)
                     text += ',';
-                text += member;
+                text += textOf(i);
             }
             text += '}';
         } else
             /* Using this throws an error that says what is wrong. */
-            for (auto & [name, _] : *jsonMembers)
-                tree.emplace(
-                    name, printValueAsJSON(state, true, *attrs->get(state.symbols.create(name))->value, pos, context));
-    }
+            for (auto & i : variables)
+                drv.structuredAttrs->object().emplace(
+                    i.name,
+                    printValueAsJSON(state, true, *attrs->get(state.symbols.create(i.name))->value, pos, context));
+    } else
+        for (auto & i : variables)
+            drv.env.emplace_hint(drv.env.end(), i.name, textOf(i));
 
     /* Everything in the context of the strings in the derivation
        attributes should be added as dependencies of the resulting
@@ -1962,38 +2039,6 @@ static void derivationStrictInternal(
         drv.outputs.insert_or_assign(i, DerivationOutput::Deferred{});
     }
 
-    /* The rest is a function of what is hashed here. Exceptions are
-       derivations that may cause a warning each time (an empty hash, an
-       `exportReferencesGraph` of the wrong type), and those that can't
-       be rendered, for the order of errors. */
-    std::optional<Hash> cacheKey;
-    if (!(outputHash && outputHash->empty())
-        && !(drv.structuredAttrs && drv.structuredAttrs->object().contains("exportReferencesGraph")) && validJSON
-        && !outputs.contains(StructuredAttrs::envVarName)) {
-        HashSink sink(HashAlgorithm::SHA256);
-        sink << drvName << contentAddressed << isImpure << outputHash.value_or("")
-             << (outputHashAlgo ? printHashAlgo(*outputHashAlgo) : "")
-             << (ingestionMethod ? ingestionMethod->render() : "");
-        instantiation.unparse(sink);
-        cacheKey = sink.finish().hash;
-
-        Value * known = nullptr;
-        state.derivationCache->cvisit(*cacheKey, [&](auto & i) { known = *i.second; });
-        if (known) {
-            /* Don't share the set, since printing shows shared ones as `«repeated»`. */
-            auto attrs = state.buildBindings(known->attrs()->size());
-            for (auto & i : *known->attrs())
-                attrs.insert(i);
-            v.mkAttrs(attrs.alreadySorted());
-            printMsg(
-                lvlChatty,
-                "instantiated '%1%' -> '%2%'",
-                drvName,
-                v.attrs()->get(state.s.drvPath)->value->string_view());
-            return;
-        }
-    }
-
     if (outputHash) {
         /* Handle fixed-output derivations.
 
@@ -2055,6 +2100,11 @@ static void derivationStrictInternal(
            environment variables have an empty value.  This ensures
            that changes in the set of output names do get reflected in
            the hash. */
+        if (structuredAttrs)
+            /* Only the derivation options are needed as a tree. */
+            for (auto & i : variables)
+                if (isStructuredOption(i.name))
+                    drv.structuredAttrs->object().emplace(i.name, json::parse(textOf(i).substr(i.name.size() + 3)));
         instantiation.fillInOutputPaths();
     }
 

@@ -984,11 +984,6 @@ void Renderer::render(auto && sink, const auto & inputDrvs, bool dynDrvDep, bool
     sink(std::string_view(rest).substr(done));
 }
 
-void Renderer::unparse(Sink & sink)
-{
-    render(sink, inputs.drvs.map, hasDynamicDrvDep(inputs), /*maskOutputs=*/false);
-}
-
 std::string Renderer::unparse()
 {
     std::string s;
