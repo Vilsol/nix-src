@@ -398,9 +398,13 @@ struct BuildingStore : StoreDirConfig
     /**
      * Delete something nobody has to wait for, at the latest before
      * the store is closed.
+     *
+     * @param mounts Closed before. Deleting directories that something is
+     * mounted on would unmount everything one by one.
      */
-    virtual void deleteInBackground(std::filesystem::path path)
+    virtual void deleteInBackground(std::filesystem::path path, AutoCloseFD mounts = {})
     {
+        mounts.close();
         deletePath(path);
     }
 

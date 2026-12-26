@@ -840,9 +840,9 @@ struct LocalBuildingStore : BuildingStore
         return &localStore;
     }
 
-    void deleteInBackground(std::filesystem::path path) override
+    void deleteInBackground(std::filesystem::path path, AutoCloseFD mounts) override
     {
-        localStore.deleteInBackground(std::move(path));
+        localStore.deleteInBackground(std::move(path), std::move(mounts));
     }
 
     void keepMountPoints(MountPoints mountPoints) override
@@ -850,7 +850,7 @@ struct LocalBuildingStore : BuildingStore
         auto kept(localStore.keptMountPoints.lock());
         kept->push_front(std::move(mountPoints));
         if (kept->size() > 4) {
-            localStore.deleteInBackground(std::move(kept->back().dir));
+            localStore.deleteInBackground(std::move(kept->back().dir), std::move(kept->back().mounts));
             kept->pop_back();
         }
     }

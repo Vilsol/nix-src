@@ -2,6 +2,7 @@
 ///@file
 
 #include "nix/store/path.hh"
+#include "nix/util/file-descriptor.hh"
 
 #include <filesystem>
 #include <memory>
@@ -27,6 +28,13 @@ struct MountPoints
     }
 
     std::shared_ptr<const StorePathSet> names;
+
+    /**
+     * On Linux, the store directory with the inputs still mounted, as a
+     * tree outside of any mount namespace, see open_tree(2). May be
+     * missing.
+     */
+    AutoCloseFD mounts;
 };
 
 } // namespace nix

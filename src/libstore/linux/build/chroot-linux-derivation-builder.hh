@@ -46,6 +46,17 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
     std::vector<InputMount> inputMounts;
 
     /**
+     * Has the inputs of a previous build mounted on their mount points.
+     * See `MountPoints::mounts`.
+     */
+    AutoCloseFD spareMounts;
+
+    /**
+     * For getting a copy of our mounts from the child.
+     */
+    AutoCloseFD mountsReceiver, mountsSender;
+
+    /**
      * Use the mount points of a previous build.
      */
     void reuseMountPoints();
@@ -54,6 +65,11 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
      * Whether a later build may use our mount points.
      */
     bool canKeepMountPoints();
+
+    /**
+     * Whether that is possible for the mounts on them, too.
+     */
+    bool canKeepMounts();
 
     ChrootLinuxDerivationBuilder(
         std::shared_ptr<BuildingStore> store,
@@ -81,7 +97,10 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
 
     void enterChroot() override;
 
-    void bindInputs(Descriptor chrootRootDirFd);
+    /**
+     * @param haveMounts Whether `spareMounts` are on the store directory.
+     */
+    void bindInputs(Descriptor chrootRootDirFd, bool haveMounts);
 
     void setUser() override;
 

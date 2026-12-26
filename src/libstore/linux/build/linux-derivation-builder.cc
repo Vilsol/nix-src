@@ -16,6 +16,7 @@
 #include "nix/util/serialise.hh"
 #include "linux/fchmodat2-compat.hh"
 #include "nix/util/system-error.hh"
+#include "nix/util/unix-domain-socket.hh"
 
 #include <algorithm>
 #include <boost/unordered/unordered_flat_map.hpp>
@@ -34,6 +35,8 @@
 #include <sys/mount.h>
 #include <sys/syscall.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <grp.h>
 
 #if HAVE_SECCOMP
@@ -559,8 +562,8 @@ void ChrootLinuxDerivationBuilder::addInputsToSandbox()
 
     /* The inputs take precedence. */
     std::erase_if(pathsInChroot, [&](auto & i) {
-        auto path = store->maybeParseStorePath(i.first.lexically_normal().native());
-        return path && inputPaths.contains(*path);
+        auto path = store->maybeParseStorePath(i.first.native());
+        return path && inputPaths.contains(*path) && std::filesystem::path(store->printStorePath(*path)) == i.first;
     });
 
     for (auto & [_, output] : outputsAndOptPaths(drv, *store))
@@ -599,16 +602,23 @@ bool ChrootLinuxDerivationBuilder::canKeepMountPoints()
        it must not have anything in common with the outside but the store. */
     return buildUser && buildUser->getUIDCount() == 1 && derivationType.isSandboxed() && buildMode == bmNormal
            && std::ranges::all_of(pathsInChroot, [&](auto & i) {
-                  if (i.first == tmpDirInSandbox())
-                      return true;
                   /* Nor may there be a mount over the directory or inside of
-                     an input. What isn't an input can only be in the
-                     directory itself, then the next build deletes it. */
+                     an input, or anything else than usual. */
                   std::filesystem::path storeDir = store->storeDir;
-                  auto target = i.first.lexically_normal();
-                  return isInDir(i.second.source.lexically_normal(), store->getRealStoreDir())
-                         && !isDirOrInDir(storeDir, target) && !isInDir(target.parent_path(), storeDir);
+                  auto target = i.first.lexically_normal(), source = i.second.source.lexically_normal();
+                  return (i.first == tmpDirInSandbox() || isInDir(source, store->getRealStoreDir()))
+                         && !isDirOrInDir(storeDir, target)
+                         && (!isInDir(target, storeDir)
+                             || (target.parent_path() == storeDir
+                                 && source == store->getRealStoreDir() / target.filename()));
               });
+}
+
+bool ChrootLinuxDerivationBuilder::canKeepMounts()
+{
+    /* A daemon could add mounts for the builder later. */
+    return !daemonSocket && !localSettings.autoAllocateUids && inputPaths.size() >= minKeptMountPoints
+           && canKeepMountPoints();
 }
 
 void ChrootLinuxDerivationBuilder::reuseMountPoints()
@@ -664,14 +674,18 @@ void ChrootLinuxDerivationBuilder::reuseMountPoints()
                     inputMounts[i->second] = InputMount::HasMountPoint;
                     continue;
                 }
+                /* This also unmounts what is on it in `spare->mounts`. */
                 if (unlinkat(dirfd(dir.get()), entry->d_name, isDir ? AT_REMOVEDIR : 0) == 0)
                     continue;
             }
             deletePath(chrootStoreDir / name);
         }
+
+        spareMounts = std::move(spare->mounts);
     } catch (std::exception & e) {
         debug("cannot use the mount points in %s: %s", PathFmt(spare->dir), e.what());
         std::ranges::replace(inputMounts, InputMount::HasMountPoint, InputMount::New);
+        spare->mounts.close();
         deletePath(spare->dir);
         deletePath(chrootStoreDir);
         createDir(chrootStoreDir);
@@ -693,6 +707,15 @@ void ChrootLinuxDerivationBuilder::cleanupBuild(bool force)
             /* It may exist, if a process with the same ID was killed. */
             && mkdir(dir.c_str(), 0700) == 0) {
             MountPoints mountPoints{.dir = std::move(dir), .names = sharedInputPaths};
+            if (mountsReceiver)
+                try {
+                    std::array<std::byte, 1> buf;
+                    auto msg = unix::receiveMessageWithFds(mountsReceiver.get(), buf);
+                    if (!msg.fds.empty())
+                        mountPoints.mounts = std::move(msg.fds.front());
+                } catch (Error & e) {
+                    debug("cannot keep the mounts of '%s': %s", store->printStorePath(drvPath), e.msg());
+                }
             AutoDelete delDir(mountPoints.dir);
             std::error_code ec;
             std::filesystem::rename(
@@ -767,6 +790,20 @@ void ChrootLinuxDerivationBuilder::startChild()
             throw SysError("opening cgroup %s", PathFmt(*cgroup));
     }
 
+    if (!canKeepMounts())
+        spareMounts.close();
+    else {
+        int sockets[2];
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) == -1)
+            throw SysError("creating a pair of sockets");
+        mountsReceiver = sockets[0];
+        mountsSender = sockets[1];
+        /* The child may not have sent anything, and there is no EOF as
+           long as another child has inherited the socket. */
+        if (fcntl(sockets[0], F_SETFL, O_NONBLOCK) == -1)
+            throw SysError("making a socket non-blocking");
+    }
+
     Pid helper = startProcess([&]() {
         sendPid.readSide.close();
 
@@ -806,6 +843,8 @@ void ChrootLinuxDerivationBuilder::startChild()
     });
 
     sendPid.writeSide.close();
+    mountsSender.close();
+    spareMounts.close();
 
     if (auto status = helper.wait(); !statusOk(status)) {
         // Ensure the slave side of the pseudoterminal has been opened at least once so that reading from the master
@@ -901,7 +940,7 @@ void ChrootLinuxDerivationBuilder::startChild()
     userNamespaceSyncDone = true;
 }
 
-void ChrootLinuxDerivationBuilder::bindInputs(Descriptor chrootRootDirFd)
+void ChrootLinuxDerivationBuilder::bindInputs(Descriptor chrootRootDirFd, bool haveMounts)
 {
     auto chrootStoreDir = chrootRootDir / std::filesystem::path(store->storeDir).relative_path();
     auto chrootStoreDirFd = valueOr(
@@ -912,16 +951,37 @@ void ChrootLinuxDerivationBuilder::bindInputs(Descriptor chrootRootDirFd)
         openDirectory(store->getRealStoreDir(), FinalSymlink::Follow),
         NIX_THROW_NATIVE_SYS_ERROR_HANDLER("opening directory %s", PathFmt(store->getRealStoreDir())));
 
+    /* If the path has been deleted or replaced since the previous build,
+       the old one is still mounted. Its inode number can't have been
+       reused, since the mount keeps the inode. This doesn't notice if
+       something has been mounted inside of the path. */
+    auto isMounted = [&](const char * name) {
+        struct ::statx mounted, wanted;
+        auto stat = [&](Descriptor dirFd, struct ::statx & st) {
+            return ::statx(dirFd, name, AT_SYMLINK_NOFOLLOW, STATX_INO | STATX_CTIME | STATX_BTIME, &st) == 0;
+        };
+        auto same = [](const struct ::statx_timestamp & a, const struct ::statx_timestamp & b) {
+            return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+        };
+        if (stat(chrootStoreDirFd.get(), mounted) && stat(realStoreDirFd.get(), wanted)
+            && mounted.stx_dev_major == wanted.stx_dev_major && mounted.stx_dev_minor == wanted.stx_dev_minor
+            && mounted.stx_ino == wanted.stx_ino && same(mounted.stx_ctime, wanted.stx_ctime)
+            && same(mounted.stx_btime, wanted.stx_btime))
+            return true;
+        ::umount2((chrootStoreDir / name).c_str(), MNT_DETACH | UMOUNT_NOFOLLOW);
+        return false;
+    };
+
     auto inputMount = inputMounts.begin();
     for (auto & path : inputPaths) {
         auto how = *inputMount++;
         if (how == InputMount::Skip)
             continue;
-        if (!tryBindIn(
-                realStoreDirFd.get(),
-                chrootStoreDirFd.get(),
-                path.to_string().data(),
-                how == InputMount::HasMountPoint))
+        auto name = path.to_string().data();
+        bool exists = how == InputMount::HasMountPoint;
+        if (exists && haveMounts && isMounted(name))
+            continue;
+        if (!tryBindIn(realStoreDirFd.get(), chrootStoreDirFd.get(), name, exists))
             doBind(
                 store->toRealPath(path),
                 chrootRootDirFd,
@@ -989,7 +1049,16 @@ void ChrootLinuxDerivationBuilder::enterChroot()
        to fail with EINVAL. Don't know why. */
     std::filesystem::path chrootStoreDir = chrootRootDir / std::filesystem::path(store->storeDir).relative_path();
 
-    if (mount(chrootStoreDir.c_str(), chrootStoreDir.c_str(), 0, MS_BIND, 0) == -1)
+    bool haveMounts = [&] {
+        /* They have the mount flags that the real store had. */
+        struct ::statvfs spare, real;
+        return spareMounts && ::fstatvfs(spareMounts.get(), &spare) == 0
+               && ::statvfs(store->getRealStoreDir().c_str(), &real) == 0 && spare.f_flag == real.f_flag
+               && ::move_mount(spareMounts.get(), "", AT_FDCWD, chrootStoreDir.c_str(), MOVE_MOUNT_F_EMPTY_PATH) == 0;
+    }();
+    spareMounts.close();
+
+    if (!haveMounts && mount(chrootStoreDir.c_str(), chrootStoreDir.c_str(), 0, MS_BIND, 0) == -1)
         throw SysError("unable to bind mount the Nix store at %1%", PathFmt(chrootStoreDir));
 
     if (daemonSocket && mount(0, chrootStoreDir.c_str(), 0, MS_SHARED, 0) == -1)
@@ -1081,21 +1150,29 @@ void ChrootLinuxDerivationBuilder::enterChroot()
         }
     };
 
-    auto isInStoreDir = [&](const std::filesystem::path & target) {
-        return target.native().starts_with(store->storeDir + "/");
-    };
+    /* In the order of the paths: the store directory could be among them,
+       and paths inside of an input. */
+    auto next = pathsInChroot.begin();
+    for (auto end = pathsInChroot.lower_bound(std::filesystem::path(store->storeDir) / "0"); next != end; ++next)
+        bindPath(next->first, next->second);
 
-    /* The store directory could be among them. */
-    for (auto & [target, i] : pathsInChroot)
-        if (!isInStoreDir(target))
-            bindPath(target, i);
+    bindInputs(chrootRootDirFd.get(), haveMounts);
 
-    bindInputs(chrootRootDirFd.get());
+    for (; next != pathsInChroot.end(); ++next)
+        bindPath(next->first, next->second);
 
-    /* These could be inside of an input. */
-    for (auto & [target, i] : pathsInChroot)
-        if (isInStoreDir(target))
-            bindPath(target, i);
+    /* For the next build. */
+    if (mountsSender) {
+        AutoCloseFD mounts =
+            ::open_tree(AT_FDCWD, chrootStoreDir.c_str(), OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_RECURSIVE);
+        if (mounts)
+            try {
+                unix::sendMessageWithFds(mountsSender.get(), std::array{std::byte{0}}, std::array{mounts.get()});
+            } catch (SysError & e) {
+                debug("cannot keep the mounts of '%s': %s", store->printStorePath(drvPath), e.msg());
+            }
+        mountsSender.close();
+    }
 
     /* Bind a new instance of procfs on /proc. */
     createDirs(chrootRootDir / "proc");

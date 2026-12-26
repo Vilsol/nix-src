@@ -516,7 +516,7 @@ public:
      * Let another thread delete something that nobody has to wait for,
      * except for the destructor.
      */
-    void deleteInBackground(std::filesystem::path path);
+    void deleteInBackground(std::filesystem::path path, AutoCloseFD mounts = {});
 
     /**
      * Wait for that. Also delete the kept mount points. Necessary before
@@ -613,7 +613,7 @@ private:
 
     struct Trash
     {
-        std::list<std::filesystem::path> paths;
+        std::list<std::pair<std::filesystem::path, AutoCloseFD>> paths;
         std::thread thread;
         bool quit = false;
     };

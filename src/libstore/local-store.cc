@@ -560,10 +560,11 @@ void LocalStore::deleteStorePath(const std::filesystem::path & path, uint64_t & 
     }
 }
 
-void LocalStore::deleteInBackground(std::filesystem::path path)
+void LocalStore::deleteInBackground(std::filesystem::path path, AutoCloseFD mounts)
 {
-    static auto deleteNow = [](const std::filesystem::path & path) {
+    static auto deleteNow = [](const std::filesystem::path & path, AutoCloseFD mounts) {
         try {
+            mounts.close();
             uint64_t bytesFreed;
             deletePath(path, bytesFreed, false);
         } catch (...) {
@@ -577,35 +578,35 @@ void LocalStore::deleteInBackground(std::filesystem::path path)
             try {
                 trash->thread = std::thread([this]() {
                     while (true) {
-                        std::filesystem::path path;
+                        std::pair<std::filesystem::path, AutoCloseFD> item;
                         {
                             auto trash(_trash.lock());
                             trash.wait(trashCV, [&] { return trash->quit || !trash->paths.empty(); });
                             if (trash->paths.empty())
                                 return;
-                            path = std::move(trash->paths.front());
+                            item = std::move(trash->paths.front());
                             trash->paths.pop_front();
                         }
-                        deleteNow(path);
+                        deleteNow(item.first, std::move(item.second));
                     }
                 });
             } catch (std::system_error & e) {
                 debug("cannot create a thread: %s", e.what());
             }
         if (trash->thread.joinable()) {
-            trash->paths.push_back(std::move(path));
+            trash->paths.emplace_back(std::move(path), std::move(mounts));
             trashCV.notify_one();
             return;
         }
     }
 
-    deleteNow(path);
+    deleteNow(path, std::move(mounts));
 }
 
 void LocalStore::finishDeletions()
 {
     for (auto & i : std::exchange(*keptMountPoints.lock(), {}))
-        deleteInBackground(std::move(i.dir));
+        deleteInBackground(std::move(i.dir), std::move(i.mounts));
     std::thread thread;
     {
         auto trash(_trash.lock());
