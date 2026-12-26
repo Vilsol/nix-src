@@ -10,15 +10,26 @@ void BadStorePathName::anchor() {}
 
 void BadStorePath::anchor() {}
 
+/* Sums instead of `||`, because GCC turns that into a bit test, which it
+   can't vectorise. */
 static bool isValidNameChar(char c)
 {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '+' || c == '-'
-           || c == '.' || c == '_' || c == '?' || c == '=';
+    return ((c >= '0') & (c <= '9')) + ((c >= 'a') & (c <= 'z')) + ((c >= 'A') & (c <= 'Z')) + (c == '+') + (c == '-')
+           + (c == '.') + (c == '_') + (c == '?') + (c == '=');
 }
 
 static bool isValidHashChar(char c)
 {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z' && c != 'e' && c != 'o' && c != 'u' && c != 't');
+    return ((c >= '0') & (c <= '9')) + ((c >= 'a') & (c <= 'z')) - (c == 'e') - (c == 'o') - (c == 'u') - (c == 't');
+}
+
+template<bool (*isValid)(char)>
+static bool allOf(std::string_view s)
+{
+    unsigned char bad = 0;
+    for (auto c : s)
+        bad |= !isValid(c);
+    return !bad;
 }
 
 std::expected<void, BadStorePathReason> validateStorePathName(std::string_view name)
@@ -42,9 +53,8 @@ std::expected<void, BadStorePathReason> validateStorePathName(std::string_view n
                 return std::unexpected(NameReservedComponent);
         }
     }
-    for (auto c : name)
-        if (!isValidNameChar(c))
-            return std::unexpected(NameIllegalCharacter);
+    if (!allOf<isValidNameChar>(name))
+        return std::unexpected(NameIllegalCharacter);
     return {};
 }
 
@@ -102,9 +112,8 @@ static std::expected<void, BadStorePathReason> validateBaseName(std::string_view
     using enum BadStorePathReason;
     if (baseName.size() < StorePath::HashLen + 1)
         return std::unexpected(TooShort);
-    for (auto c : baseName.substr(0, StorePath::HashLen))
-        if (!isValidHashChar(c))
-            return std::unexpected(IllegalHashCharacter);
+    if (!allOf<isValidHashChar>(baseName.substr(0, StorePath::HashLen)))
+        return std::unexpected(IllegalHashCharacter);
     if (baseName[StorePath::HashLen] != '-')
         return std::unexpected(NoDashAfterHash);
     return validateStorePathName(baseName.substr(StorePath::HashLen + 1));
