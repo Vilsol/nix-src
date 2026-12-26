@@ -6,6 +6,7 @@
 #include <memory_resource>
 
 #include "nix/expr/eval.hh"
+#include "nix/expr/expr-encoding.hh"
 #include "nix/expr/value.hh"
 #include "nix/expr/static-string-data.hh"
 
@@ -259,6 +260,19 @@ struct ParserState
      * Holds the elements of `ParserVector`s until everything is parsed.
      */
     std::pmr::monotonic_buffer_resource memory = {};
+
+    /**
+     * Filled in if it isn't null.
+     */
+    ParserRecord * record = nullptr;
+
+    Symbol createSymbol(std::string_view name)
+    {
+        auto symbol = symbols.create(name);
+        if (record)
+            record->symbols.push_back(symbol);
+        return symbol;
+    }
 
     void dupAttr(std::span<const AttrName> attrPath, const PosIdx pos, const PosIdx prevPos);
     void dupAttr(Symbol attr, const PosIdx pos, const PosIdx prevPos);
