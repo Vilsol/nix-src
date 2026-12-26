@@ -1896,10 +1896,10 @@ static void derivationStrictInternal(
         for (auto flag : {structuredAttrs, contentAddressed, isImpure})
             inputs += flag ? '1' : '0';
         bool hasPath = false;
-        for (auto & c : context) {
-            hasPath |= std::holds_alternative<NixStringContextElem::Path>(c.raw);
-            addInput(c.to_string());
-        }
+        context.forEachEncoded([&](std::string_view elem) {
+            hasPath |= elem.starts_with('@');
+            addInput(elem);
+        });
         addSize(attrsSize);
         if (!hasPath)
             cacheKey = hashString(HashAlgorithm::SHA256, inputs);

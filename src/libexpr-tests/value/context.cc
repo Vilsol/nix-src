@@ -123,4 +123,55 @@ RC_GTEST_PROP(NixStringContextElemTest, prop_round_rip, (const NixStringContextE
     RC_ASSERT(o == NixStringContextElem::parse(o.to_string(), xpSettings));
 }
 
+/**
+ * Elements that have not been parsed yet make no difference.
+ */
+RC_GTEST_PROP(NixStringContextTest, prop_encoded, (const std::vector<NixStringContextElem> & elems, uint64_t parsed))
+{
+    ExperimentalFeatureSettings xpSettings;
+    std::set<NixStringContextElem> expected;
+    NixStringContext context;
+    size_t encoded = 0;
+    std::set<std::string> visited, all;
+    for (auto & elem : elems) {
+        auto s = elem.to_string();
+        /* Those with a dynamic derivation are parsed at once. */
+        if (std::ranges::count(s, '!') > 2)
+            continue;
+        expected.insert(elem);
+        all.insert(s);
+        if (parsed >> (expected.size() % 64) & 1)
+            context.insert(elem);
+        else {
+            context.insertEncoded(s);
+            encoded++;
+        }
+    }
+    context.forEachEncoded([&](std::string_view s) { visited.insert(std::string(s)); });
+    RC_ASSERT(visited == all);
+    if (auto single = context.singleEncoded())
+        RC_ASSERT(encoded == 1 && expected.size() == 1 && *single == expected.begin()->to_string());
+    RC_ASSERT(context.empty() == expected.empty());
+    RC_ASSERT(std::ranges::equal(context, expected));
+    RC_ASSERT(context.size() == expected.size());
+}
+
+/**
+ * Repeated elements don't pile up.
+ */
+TEST(NixStringContextTest, repeated)
+{
+    std::string elem = "g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-x";
+    NixStringContext context;
+    for (size_t i = 0; i < 100000; i++)
+        context.insertEncoded(elem);
+    size_t visited = 0;
+    context.forEachEncoded([&](std::string_view s) {
+        ASSERT_EQ(s, elem);
+        visited++;
+    });
+    ASSERT_LT(visited, 1000);
+    ASSERT_EQ(context.size(), 1);
+}
+
 } // namespace nix

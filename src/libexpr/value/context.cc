@@ -2,6 +2,8 @@
 #include "nix/expr/value/context.hh"
 #include "nix/store/store-dir-config.hh"
 
+#include <cstring>
+
 namespace nix {
 
 void BadNixStringContextElem::anchor() {}
@@ -122,6 +124,52 @@ std::string NixStringContextElem::display(const StoreDirConfig & store) const
             },
         },
         raw);
+}
+
+/**
+ * Take the first element from what `NixStringContext::insertEncoded()`
+ * has written.
+ */
+static std::string_view takeEncoded(std::string_view & encoded)
+{
+    size_t size;
+    std::memcpy(&size, encoded.data(), sizeof(size));
+    auto elem = encoded.substr(sizeof(size), size);
+    encoded.remove_prefix(sizeof(size) + size);
+    return elem;
+}
+
+void NixStringContext::parse() const
+{
+    for (std::string_view rest = encoded; !rest.empty();)
+        elems.insert(NixStringContextElem::parse(takeEncoded(rest)));
+    encoded.clear();
+}
+
+void NixStringContext::insertEncoded(std::string_view elem)
+{
+    auto size = elem.size();
+    encoded.append(reinterpret_cast<const char *>(&size), sizeof(size));
+    encoded += elem;
+    if (encoded.size() > maxEncodedSize)
+        parse();
+}
+
+void NixStringContext::forEachEncoded(fun<void(std::string_view)> f) const
+{
+    for (auto & elem : elems)
+        f(elem.to_string());
+    for (std::string_view rest = encoded; !rest.empty();)
+        f(takeEncoded(rest));
+}
+
+std::optional<std::string_view> NixStringContext::singleEncoded() const
+{
+    if (!elems.empty() || encoded.empty())
+        return std::nullopt;
+    std::string_view rest = encoded;
+    auto elem = takeEncoded(rest);
+    return rest.empty() ? std::optional{elem} : std::nullopt;
 }
 
 } // namespace nix

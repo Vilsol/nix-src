@@ -2,6 +2,7 @@
 ///@file
 
 #include "nix/util/comparator.hh"
+#include "nix/util/fun.hh"
 #include "nix/store/derived-path.hh"
 #include "nix/util/variant-wrapper.hh"
 
@@ -120,11 +121,110 @@ struct NixStringContextElem
 };
 
 /**
+ * A set of `NixStringContextElem`. Those that come from values are only
+ * parsed when somebody looks at them, so not even that is thread-safe.
+ *
  * @todo This should be renamed to `StringContextBuilder`.
  *
  * @see NixStringContextElem for explanation why.
  */
-typedef std::set<NixStringContextElem> NixStringContext;
+class NixStringContext
+{
+    using Elems = std::set<NixStringContextElem>;
+
+    mutable Elems elems;
+
+    /**
+     * Elements that have not been parsed yet, as they are encoded in
+     * values, each after its size.
+     */
+    mutable std::string encoded;
+
+    /**
+     * There may be repeated ones in `encoded`, so don't let it grow.
+     */
+    static constexpr size_t maxEncodedSize = 16 * 1024;
+
+    void parse() const;
+
+    const Elems & parsed() const
+    {
+        if (!encoded.empty())
+            parse();
+        return elems;
+    }
+
+public:
+    using value_type = Elems::value_type;
+    using const_iterator = Elems::const_iterator;
+    using iterator = const_iterator;
+
+    NixStringContext() = default;
+
+    NixStringContext(std::initializer_list<NixStringContextElem> elems)
+        : elems(elems)
+    {
+    }
+
+    const_iterator begin() const
+    {
+        return parsed().begin();
+    }
+
+    const_iterator end() const
+    {
+        return parsed().end();
+    }
+
+    size_t size() const
+    {
+        return parsed().size();
+    }
+
+    bool empty() const
+    {
+        return encoded.empty() && elems.empty();
+    }
+
+    bool contains(const NixStringContextElem & elem) const
+    {
+        return parsed().contains(elem);
+    }
+
+    bool operator==(const NixStringContext & other) const
+    {
+        return parsed() == other.parsed();
+    }
+
+    void insert(NixStringContextElem elem)
+    {
+        elems.insert(std::move(elem));
+    }
+
+    void emplace(auto &&... args)
+    {
+        elems.emplace(std::forward<decltype(args)>(args)...);
+    }
+
+    /**
+     * Insert an element in the form that `NixStringContextElem::parse()`
+     * accepts. It must be valid.
+     */
+    void insertEncoded(std::string_view elem);
+
+    /**
+     * Call a function with each element in its encoded form, without
+     * parsing any. There may be repeated ones, and the order depends on
+     * how they were inserted.
+     */
+    void forEachEncoded(fun<void(std::string_view)> f) const;
+
+    /**
+     * The encoded form of the only element, if that is known without
+     * parsing any.
+     */
+    std::optional<std::string_view> singleEncoded() const;
+};
 
 /**
  * Returns false if `context` has no elements other than

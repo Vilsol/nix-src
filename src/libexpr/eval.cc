@@ -1153,6 +1153,12 @@ Value::StringWithContext::Context::fromBuilder(const NixStringContext & context,
     if (context.empty())
         return nullptr;
 
+    if (auto elem = context.singleEncoded()) {
+        auto ctx = new (mem.allocBytes<value_type, sizeof(Context)>(1)) Context(1);
+        ctx->elems[0] = &StringData::make(mem, *elem);
+        return ctx;
+    }
+
     auto ctx = new (mem.allocBytes<value_type, sizeof(Context)>(context.size())) Context(context.size());
     std::ranges::transform(
         context, ctx->elems, [&](const NixStringContextElem & elt) { return &StringData::make(mem, elt.to_string()); });
@@ -2928,8 +2934,15 @@ std::string_view EvalState::forceString(Value & v, const PosIdx pos, std::string
 void copyContext(const Value & v, NixStringContext & context, const ExperimentalFeatureSettings & xpSettings)
 {
     if (auto * ctx = v.context())
-        for (auto * elem : *ctx)
-            context.insert(NixStringContextElem::parse(elem->view(), xpSettings));
+        for (auto * elem : *ctx) {
+            auto s = elem->view();
+            /* Dynamic derivations are an experimental feature, so
+               they may throw an error here. */
+            if (s.starts_with('!') && s.find('!', 1) != s.rfind('!'))
+                context.insert(NixStringContextElem::parse(s, xpSettings));
+            else
+                context.insertEncoded(s);
+        }
 }
 
 std::string_view EvalState::forceString(
