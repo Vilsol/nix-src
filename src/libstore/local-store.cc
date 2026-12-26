@@ -46,6 +46,7 @@
 
 #ifndef _WIN32
 #  include <grp.h>
+#  include <sys/resource.h>
 #endif
 
 #ifdef __linux__
@@ -572,7 +573,18 @@ void LocalStore::deleteInBackground(std::filesystem::path path, AutoCloseFD moun
         }
     };
 
-    {
+    /* The deletion opens every level of nested directories, which would be
+       missing for the next build meanwhile. */
+    static bool enoughFiles = [] {
+#ifndef _WIN32
+        struct rlimit limit;
+        return getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur >= 65536;
+#else
+        return true;
+#endif
+    }();
+
+    if (enoughFiles) {
         auto trash(_trash.lock());
         if (!trash->thread.joinable())
             try {
