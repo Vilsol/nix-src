@@ -219,6 +219,15 @@ void Worker::childStarted(
     }
 }
 
+void Worker::startTimeouts(Goal * goal)
+{
+    for (auto & child : children)
+        if (child.goal2 == goal) {
+            child.respectTimeouts = true;
+            child.timeStarted = child.lastOutput = steady_time_point::clock::now();
+        }
+}
+
 void Worker::childTerminated(Goal * goal)
 {
     childTerminated(goal, goal->jobCategory());

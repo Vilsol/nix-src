@@ -257,9 +257,31 @@ private:
 protected:
 
     /**
-     * Process messages send by the sandbox initialization.
+     * Process messages send by the sandbox initialization, until it is done.
      */
     void processSandboxSetupMessages();
+
+    std::string_view handleSetupOutput(std::string_view data) override;
+
+    bool isSettingUp() override
+    {
+        return settingUp;
+    }
+
+    void handleSetupEOF() override;
+
+private:
+
+    /**
+     * Whether the child is still setting up the sandbox.
+     */
+    bool settingUp = true;
+
+    /**
+     * What it has written so far: complete lines, and the current one.
+     */
+    std::vector<std::string> setupMessages;
+    std::string setupLine;
 
 private:
 

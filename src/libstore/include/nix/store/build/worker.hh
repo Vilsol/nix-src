@@ -366,6 +366,12 @@ public:
         bool respectTimeouts);
 
     /**
+     * Respect timeouts from now on, for a child that was registered
+     * without them.
+     */
+    void startTimeouts(Goal * goal);
+
+    /**
      * Unregisters a running child process.
      *
      * This overload requires `goal` to point to a fully constructed,

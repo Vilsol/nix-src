@@ -1085,9 +1085,16 @@ Goal::Co<DerivationBuildingGoal::LocalBuildOutcome> DerivationBuildingGoal::buil
 
     actLock.reset();
 
-    worker.childStarted(shared_from_this(), {builder->logChannel()}, true, true);
+    /* The sandbox is still being set up, which is not part of the build. */
+    worker.childStarted(shared_from_this(), {builder->logChannel()}, true, false);
 
-    started();
+    auto startedIfSetUp = [&]() {
+        if (buildLog || builder->isSettingUp())
+            return;
+        worker.startTimeouts(this);
+        started();
+    };
+    startedIfSetUp();
 
     uint64_t logSize = 0;
 
@@ -1095,16 +1102,21 @@ Goal::Co<DerivationBuildingGoal::LocalBuildOutcome> DerivationBuildingGoal::buil
         auto event = co_await WaitForChildEvent{};
         if (auto * output = std::get_if<ChildOutput>(&event)) {
             if (output->fd == builder->logDescriptor()) {
-                logSize += output->data.size();
+                auto data = builder->handleSetupOutput(output->data);
+                startedIfSetUp();
+                if (data.empty())
+                    continue;
+                logSize += data.size();
                 if (worker.settings.maxLogSize && logSize > worker.settings.maxLogSize) {
                     builder->killChild();
                     co_return reportResult(logLimitExceeded(), buildLog->act->id);
                 }
-                (*buildLog)(output->data);
+                (*buildLog)(data);
                 if (logFile->sink)
-                    (*logFile->sink)(output->data);
+                    (*logFile->sink)(data);
             }
         } else if (std::get_if<ChildEOF>(&event)) {
+            builder->handleSetupEOF();
             buildLog->flush();
             break;
         } else if (auto * timeout = std::get_if<std::unique_ptr<TimedOut>>(&event)) {

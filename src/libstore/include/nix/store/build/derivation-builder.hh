@@ -261,6 +261,32 @@ public:
     virtual std::optional<Descriptor> startBuild() = 0;
 
     /**
+     * The first output of the child is about setting up the sandbox.
+     * This runs in parallel with other builds, so the caller must pass
+     * everything it reads through this function.
+     *
+     * @returns The part of `data` that comes from the builder itself.
+     */
+    virtual std::string_view handleSetupOutput(std::string_view data)
+    {
+        return data;
+    }
+
+    /**
+     * Whether the builder itself has not been started yet.
+     */
+    virtual bool isSettingUp()
+    {
+        return false;
+    }
+
+    /**
+     * Must be called when there is no more output. Throws an error if
+     * the builder was never started.
+     */
+    virtual void handleSetupEOF() {}
+
+    /**
      * Tear down build environment after the builder exits (either on
      * its own or if it is killed).
      *

@@ -414,8 +414,6 @@ std::optional<Descriptor> UnixDerivationBuilderImpl::startBuild()
     if (auto tracker = store->getActiveBuildsTracker())
         activeBuildHandle.emplace(tracker->buildStarted(getActiveBuild()));
 
-    processSandboxSetupMessages();
-
     return builderOut.get();
 }
 
@@ -610,33 +608,58 @@ void UnixDerivationBuilderImpl::startChild()
 
 void UnixDerivationBuilderImpl::processSandboxSetupMessages()
 {
-    std::vector<std::string> msgs;
-    while (true) {
-        std::string msg = [&]() {
-            try {
-                return readLine(builderOut.get());
-            } catch (Error & e) {
-                auto status = pid != unix::INVALID_PID ? pid.wait() : 0;
-                e.addTrace(
-                    {},
-                    "while waiting for the build environment for '%s' to initialize (%s, previous messages: %s)",
-                    store->printStorePath(drvPath),
-                    status ? statusToString(status) : "no status",
-                    concatStringsSep("\n", msgs));
-                throw;
-            }
-        }();
-        if (msg.substr(0, 1) == "\2")
-            break;
-        if (msg.substr(0, 1) == "\1") {
-            FdSource source(builderOut.get());
+    std::array<char, 1024> buf;
+    while (settingUp) {
+        auto n = ::read(builderOut.get(), buf.data(), buf.size());
+        if (n > 0)
+            handleSetupOutput({buf.data(), (size_t) n});
+        else if (n == 0 || errno == EIO) /* A pseudoterminal gives EIO when its other side is closed. */
+            handleSetupEOF();
+        else if (errno != EINTR)
+            throw SysError("reading from the builder of '%s'", store->printStorePath(drvPath));
+    }
+}
+
+std::string_view UnixDerivationBuilderImpl::handleSetupOutput(std::string_view data)
+{
+    while (settingUp) {
+        auto n = data.find('\n');
+        setupLine += data.substr(0, n);
+        if (n == data.npos)
+            return {};
+        data.remove_prefix(n + 1);
+        auto msg = std::exchange(setupLine, "");
+        if (msg.starts_with('\2'))
+            settingUp = false;
+        else if (msg.starts_with('\1')) {
+            StringSource buffered(data);
+            FdSource rest(builderOut.get());
+            ChainSource source(buffered, rest);
             auto ex = readError(source);
             ex.addTrace({}, "while setting up the build environment");
             throw std::move(ex);
+        } else {
+            debug("sandbox setup: " + msg);
+            setupMessages.push_back(std::move(msg));
         }
-        debug("sandbox setup: " + msg);
-        msgs.push_back(std::move(msg));
     }
+    return data;
+}
+
+void UnixDerivationBuilderImpl::handleSetupEOF()
+{
+    if (!settingUp)
+        return;
+
+    auto status = pid != unix::INVALID_PID ? pid.wait() : 0;
+    EndOfFile e("unexpected EOF reading a line");
+    e.addTrace(
+        {},
+        "while waiting for the build environment for '%s' to initialize (%s, previous messages: %s)",
+        store->printStorePath(drvPath),
+        status ? statusToString(status) : "no status",
+        concatStringsSep("\n", setupMessages));
+    throw e;
 }
 
 void UnixDerivationBuilderImpl::initEnv()
