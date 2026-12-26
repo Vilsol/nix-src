@@ -602,13 +602,32 @@ private:
      */
     using DrvOutputPaths = std::vector<std::pair<std::string, StorePath>>;
 
+    DrvOutputPaths getDrvOutputPaths(const Derivation & drv);
+
     /**
      * Read a derivation that may not be valid yet, and verify that it
      * has the right output paths.
+     *
+     * @param readDrvs The input derivations whose hashes had to be
+     * computed. They are not necessarily valid either.
      */
-    DrvOutputPaths readDrvOutputPaths(const StorePath & drvPath);
+    DrvOutputPaths readDrvOutputPaths(const StorePath & drvPath, StorePathSet & readDrvs);
 
-    uint64_t addValidPath(State & state, const ValidPathInfo & info, const DrvOutputPaths * drvOutputPaths);
+    /**
+     * Put the masked hashes of the input derivations of `drv` into
+     * `derivation::masked::hashes`, unless they depend on more than the
+     * store path of that derivation. This is the case if it or one that
+     * it depends on is the output of another derivation, since that can
+     * get other contents.
+     *
+     * @param unknownDrvs Remembers which ones those are.
+     *
+     * @return Whether there are none of those.
+     */
+    bool loadDrvHashes(const Derivation & drv, StorePathSet & unknownDrvs);
+
+    uint64_t addValidPath(
+        State & state, const ValidPathInfo & info, const DrvOutputPaths * drvOutputPaths, StorePathSet & readDrvs);
 
     void invalidatePath(State & state, const StorePath & path);
 

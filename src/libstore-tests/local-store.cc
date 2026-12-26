@@ -1,5 +1,8 @@
+#include <boost/unordered/concurrent_flat_map.hpp>
 #include <gtest/gtest.h>
 
+#include "nix/store/derivation/aterm.hh"
+#include "nix/store/derivation/masked.hh"
 #include "nix/store/gc-store.hh"
 #include "nix/store/local-store.hh"
 #include "nix/store/globals.hh"
@@ -436,6 +439,66 @@ TEST_F(LocalStoreAddMultipleTest, reusesOnlyWhatWasVerified)
 
     add({{narHash, {}}});
     EXPECT_EQ(store->queryPathInfo(path)->narHash, narHash);
+}
+
+/* Tests how the output paths of derivations are verified when they are registered. */
+class LocalStoreDrvHashesTest : public LocalStorePathInfoCacheTest
+{
+protected:
+    Derivation makeDrv(const std::string & name, const std::string & x, const std::vector<StorePath> & inputDrvs = {})
+    {
+        Derivation drv;
+        drv.name = name;
+        drv.platform = "x86_64-linux";
+        drv.builder = "/bin/sh";
+        drv.env = {{"x", x}, {"out", ""}};
+        drv.outputs.insert_or_assign("out", DerivationOutput{DerivationOutput::Deferred{}});
+        for (auto & path : inputDrvs)
+            drv.inputs.insert(SingleDerivedPath::Built{makeConstantStorePathRef(path), "out"});
+        fillInOutputPaths(drv, *store);
+        return drv;
+    }
+
+    /* What another process would start with. */
+    void forget()
+    {
+        derivation::masked::hashes.clear();
+        store = openStore();
+    }
+};
+
+TEST_F(LocalStoreDrvHashesTest, contentsNotDeterminedByPath)
+{
+    /* Like a derivation that is the output of another one, which may be built again with another result. */
+    StorePath depPath{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-dep.drv"};
+    auto addDep = [&](const Derivation & drv, RepairFlag repair) {
+        StringSink nar;
+        dumpString(derivation::unparse(drv, *store), nar);
+        ValidPathInfo info{depPath, UnkeyedValidPathInfo(*store, hashString(HashAlgorithm::SHA256, nar.s))};
+        info.narSize = nar.s.size();
+        StringSource source(nar.s);
+        store->addToStore(info, source, repair, NoCheckSigs);
+    };
+
+    auto dep1 = makeDrv("dep", "1"), dep2 = makeDrv("dep", "2");
+    addDep(dep1, NoRepair);
+    auto user1 = makeDrv("user", "1", {depPath}), user2 = makeDrv("user", "2", {depPath});
+    forget();
+    store->writeDerivation(user1);
+
+    addDep(dep2, Repair);
+    EXPECT_THROW(store->writeDerivation(user2), Error);
+
+    /* Doesn't take exponential time. */
+    std::vector<StorePath> inputs{depPath};
+    for (int i = 0; i < 40; i++) {
+        auto n = std::to_string(i);
+        inputs = {
+            store->writeDerivation(makeDrv("left", n, inputs)), store->writeDerivation(makeDrv("right", n, inputs))};
+    }
+    auto last = makeDrv("last", "1", inputs);
+    forget();
+    store->writeDerivation(last);
 }
 
 } // namespace nix

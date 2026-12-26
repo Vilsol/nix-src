@@ -8,6 +8,7 @@
 #include "nix/store/pathlocks.hh"
 #include "nix/store/worker-protocol.hh"
 #include "nix/store/derivations.hh"
+#include "nix/store/derivation/masked.hh"
 #include "nix/store/realisation.hh"
 #include "nix/store/references.hh"
 #include "nix/util/callback.hh"
@@ -28,6 +29,7 @@
 #include "nix/util/system-error.hh"
 
 #include <algorithm>
+#include <boost/unordered/concurrent_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <cstring>
 
@@ -855,15 +857,58 @@ void LocalStore::cacheDrvOutputMapping(
     });
 }
 
-LocalStore::DrvOutputPaths LocalStore::readDrvOutputPaths(const StorePath & drvPath)
+/**
+ * For use after `loadDrvHashes()`, when no other derivation should have to be read.
+ */
+static derivation::ReadDerivation dontReadDerivations(const StoreDirConfig & store)
 {
-    auto drv = readInvalidDerivation(drvPath);
+    return [&store](const StorePath & drvPath) -> Derivation {
+        throw Error("the hash of derivation '%s' has not been loaded", store.printStorePath(drvPath));
+    };
+}
 
-    /* Verify that the output paths in the derivation are correct
-       (i.e., follow the scheme for computing output paths from
-       derivations). */
-    checkInvariants(drv, *this, drvPath);
+bool LocalStore::loadDrvHashes(const Derivation & drv, StorePathSet & unknownDrvs)
+{
+    namespace masked = derivation::masked;
 
+    bool complete = true;
+    auto dontRead = dontReadDerivations(*this);
+
+    for (auto & input : drv.inputs) {
+        auto built = std::get_if<SingleDerivedPath::Built>(&input.raw());
+        if (!built)
+            continue;
+        auto inputPath = std::get_if<SingleDerivedPath::Opaque>(&built->drvPath->raw());
+        if (!inputPath)
+            /* Then the masked hash of `drv` is not known, whatever the input derivation will be. */
+            continue;
+        auto & path = inputPath->path;
+        if (masked::hashes.contains(path))
+            continue;
+        if (unknownDrvs.contains(path)) {
+            complete = false;
+            continue;
+        }
+        checkInterrupt();
+        try {
+            auto inputDrv = readInvalidDerivation(path);
+            /* The path of a derivation that is the output of another one says nothing about its contents. */
+            if (nix::computeStorePath(*this, inputDrv) == path && loadDrvHashes(inputDrv, unknownDrvs)) {
+                masked::hashes.insert_or_assign(path, masked::hashInput(*this, dontRead, inputDrv));
+                continue;
+            }
+        } catch (Error &) {
+            /* Whoever needs this hash gets the error again. */
+        }
+        unknownDrvs.insert(path);
+        complete = false;
+    }
+
+    return complete;
+}
+
+LocalStore::DrvOutputPaths LocalStore::getDrvOutputPaths(const Derivation & drv)
+{
     DrvOutputPaths res;
     for (auto & i : outputsAndOptPaths(drv, *this))
         /* Floating CA derivations have indeterminate output paths until
@@ -873,7 +918,27 @@ LocalStore::DrvOutputPaths LocalStore::readDrvOutputPaths(const StorePath & drvP
     return res;
 }
 
-uint64_t LocalStore::addValidPath(State & state, const ValidPathInfo & info, const DrvOutputPaths * drvOutputPaths)
+LocalStore::DrvOutputPaths LocalStore::readDrvOutputPaths(const StorePath & drvPath, StorePathSet & readDrvs)
+{
+    auto drv = readInvalidDerivation(drvPath);
+
+    /* Verify that the output paths in the derivation are correct
+       (i.e., follow the scheme for computing output paths from
+       derivations). */
+    checkInvariants(
+        drv,
+        *this,
+        derivation::ReadDerivation([&](const StorePath & path) {
+            readDrvs.insert(path);
+            return readInvalidDerivation(path);
+        }),
+        drvPath);
+
+    return getDrvOutputPaths(drv);
+}
+
+uint64_t LocalStore::addValidPath(
+    State & state, const ValidPathInfo & info, const DrvOutputPaths * drvOutputPaths, StorePathSet & readDrvs)
 {
     if (info.ca.has_value() && !info.isContentAddressed(*this))
         throw Error(
@@ -914,7 +979,7 @@ uint64_t LocalStore::addValidPath(State & state, const ValidPathInfo & info, con
            undone. */
         DrvOutputPaths read;
         if (!drvOutputPaths) {
-            read = readDrvOutputPaths(info.path);
+            read = readDrvOutputPaths(info.path, readDrvs);
             drvOutputPaths = &read;
         }
 
@@ -1190,10 +1255,16 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
     /* Read derivations before locking the database, since that takes
        much longer than registering them. */
     std::unordered_map<StorePath, DrvOutputPaths> drvOutputPaths;
+    StorePathSet unknownDrvs;
     for (auto & [path, _] : infos)
-        if (path.isDerivation())
+        if (path.isDerivation() && !retrySQLite<bool>([&]() { return isValidPath_(*_state->lock(), path); }))
             try {
-                drvOutputPaths.emplace(path, readDrvOutputPaths(path));
+                auto drv = readInvalidDerivation(path);
+                /* Otherwise something may have changed when it is registered. */
+                if (loadDrvHashes(drv, unknownDrvs)) {
+                    checkInvariants(drv, *this, dontReadDerivations(*this), path);
+                    drvOutputPaths.emplace(path, getDrvOutputPaths(drv));
+                }
             } catch (Error &) {
                 /* Only matters if the path is not valid yet, then
                    addValidPath() throws it. */
@@ -1206,9 +1277,18 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
         StorePathSet paths;
         std::unordered_map<StorePath, uint64_t> ids;
 
+        /* Forget the hashes of the derivations that are read while the database is locked. They may be those of
+           derivations that are not valid, or that are outputs of other derivations, which can have other contents
+           the next time. */
+        StorePathSet readDrvs;
+        Finally forget([&]() {
+            for (auto & path : readDrvs)
+                derivation::masked::hashes.erase(path);
+        });
+
         for (auto & [_, i] : infos) {
             assert(i.narHash.algo == HashAlgorithm::SHA256);
-            ids.insert_or_assign(i.path, addValidPath(*state, i, get(drvOutputPaths, i.path)));
+            ids.insert_or_assign(i.path, addValidPath(*state, i, get(drvOutputPaths, i.path), readDrvs));
             paths.insert(i.path);
         }
 
