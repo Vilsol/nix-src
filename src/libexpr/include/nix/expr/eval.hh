@@ -208,6 +208,9 @@ typedef std::map<std::string, RootValue> ValMap;
 
 typedef boost::unordered_flat_map<PosIdx, DocComment, std::hash<PosIdx>> DocCommentMap;
 
+class ParseCache;
+struct ParserRecord;
+
 struct Env
 {
     Env * up;
@@ -599,6 +602,18 @@ private:
      */
     const ref<boost::concurrent_flat_map<SourcePath, ref<DocCommentMap>>> positionToDocComment;
 
+    /**
+     * See `getParseCache()`.
+     */
+    std::once_flag parseCacheCreated;
+    std::shared_ptr<ParseCache> parseCache;
+    size_t parseCacheEnvSize = 0;
+
+    /**
+     * The cache for files that are parsed with `staticBaseEnv`, or null if there is none.
+     */
+    ParseCache * getParseCache();
+
     LookupPath lookupPath;
 
     struct LookupPathResolvedState
@@ -715,6 +730,12 @@ public:
      */
     Expr * parseExprFromFile(const SourcePath & path);
     Expr * parseExprFromFile(const SourcePath & path, const std::shared_ptr<StaticEnv> & staticEnv);
+
+    /**
+     * Write the files parsed so far to the cache on disk. This happens at the end anyway, but not if we are about to
+     * exec another program.
+     */
+    void flushParseCache();
 
     /**
      * Parse a Nix expression from the specified string.
@@ -1061,7 +1082,10 @@ private:
         size_t length,
         Pos::Origin origin,
         const SourcePath & basePath,
-        const std::shared_ptr<StaticEnv> & staticEnv);
+        const std::shared_ptr<StaticEnv> & staticEnv,
+        ParserRecord * record = nullptr);
+
+    void addDocComments(const SourcePath & path, ref<DocCommentMap> docComments);
 
     ExprAttrs * parseReplBindings(
         char * text,

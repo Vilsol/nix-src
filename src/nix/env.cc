@@ -117,6 +117,7 @@ struct CmdShell : InstallablesCommand, MixEnvironment
         // Release our references to eval caches to ensure they are persisted to disk, because
         // we are about to exec out of this process without running C++ destructors.
         state->evalCaches.clear();
+        state->flushParseCache();
 
         execProgramInStore(store, UseLookupPath::Use, *command.begin(), args);
     }

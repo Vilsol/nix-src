@@ -28,6 +28,7 @@ headers = [ config_pub_h ] + files(
   'json-to-value.hh',
   'nixexpr.hh',
   'parallel-eval.hh',
+  'parse-cache.hh',
   'parser-state.hh',
   'primops.hh',
   'print-ambiguous.hh',

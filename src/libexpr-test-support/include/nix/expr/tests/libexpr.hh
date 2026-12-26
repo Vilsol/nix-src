@@ -37,6 +37,8 @@ protected:
         : LibExprTest(openStore("dummy://"), [](bool & readOnlyMode) {
             EvalSettings settings{readOnlyMode};
             settings.nixPath = {};
+            /* Tests should not depend on what others did before, nor leave anything behind. */
+            settings.parseCacheSize = 0;
             return settings;
         })
     {

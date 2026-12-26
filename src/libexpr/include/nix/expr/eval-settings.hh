@@ -520,6 +520,20 @@ public:
           If disabled, lock file entries always contain a NAR hash.
         )"};
 
+    Setting<uint64_t> parseCacheSize{
+        this,
+        256 << 20,
+        "parse-cache-size",
+        R"(
+          The maximum size in bytes of the cache of parsed Nix files in `~/.cache/nix/parse-cache-v1`.
+
+          Files that were evaluated before, by any evaluation of the same user, are loaded from this cache instead of being parsed again.
+          When the cache gets too big, the parts that were not used for the longest time are deleted.
+          It can be deleted at any time.
+
+          The value `0` turns off the cache.
+        )"};
+
     Setting<unsigned int> evalCores{
         this,
         1,

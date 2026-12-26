@@ -1,6 +1,7 @@
 #include "nix/expr/eval.hh"
 #include "nix/expr/eval-error.hh"
 #include "nix/expr/eval-settings.hh"
+#include "nix/expr/parse-cache.hh"
 #include "nix/expr/primops.hh"
 #include "nix/expr/print-options.hh"
 #include "nix/expr/symbol-table.hh"
@@ -247,7 +248,7 @@ bool ValueStorage<sizeof(void *)>::isTrivial() const
         if (p1_ & discriminatorMask)
             /* This is a function application. */
             return false;
-        auto expr = untagPointer<Expr *>(p1_);
+        auto expr = &resolveLazyExpr(*untagPointer<Expr *>(p1_));
         return (dynamic_cast<ExprAttrs *>(expr) && ((ExprAttrs *) expr)->dynamicAttrs->empty())
                || dynamic_cast<ExprLambda *>(expr) || dynamic_cast<ExprList *>(expr);
     }
@@ -612,7 +613,11 @@ EvalState::EvalState(
     }
 }
 
-EvalState::~EvalState() {}
+EvalState::~EvalState()
+{
+    /* Its thread uses the symbol table. */
+    parseCache.reset();
+}
 
 void EvalState::allowPathLegacy(const std::string & path)
 {
@@ -3759,12 +3764,98 @@ Expr * EvalState::parseExprFromFile(const SourcePath & path)
     return parseExprFromFile(path, staticBaseEnv);
 }
 
+ParseCache * EvalState::getParseCache()
+{
+    std::call_once(parseCacheCreated, [&] {
+        auto isWarning = [](auto & setting) { return setting.get() == Diagnose::Warn; };
+        if (!settings.parseCacheSize || isWarning(settings.lintUrlLiterals) || isWarning(settings.lintShortPathLiterals)
+            || isWarning(settings.lintAbsolutePathLiterals))
+            return;
+
+        /* Everything that has an influence on the result of parsing besides the file. */
+        std::string context =
+            fmt("%s %d %d %d %d",
+                std::endian::native == std::endian::little ? "little" : "big",
+                experimentalFeatureSettings.isEnabled(Xp::PipeOperators),
+                (int) settings.lintUrlLiterals.get(),
+                (int) settings.lintShortPathLiterals.get(),
+                (int) settings.lintAbsolutePathLiterals.get());
+        StringSet names;
+        for (auto & [name, _] : staticBaseEnv->vars)
+            names.emplace(symbols[name]);
+        for (auto & name : names)
+            context += " " + name;
+
+        try {
+            parseCache = ParseCache::create(context, settings.parseCacheSize).get_ptr();
+            parseCacheEnvSize = staticBaseEnv->vars.size();
+        } catch (Error & e) {
+            debug("not using the parse cache: %s", e.msg());
+        }
+    });
+
+    /* The debugger needs information that only `bindVars()` collects. */
+    return parseCache && !debugRepl && staticBaseEnv->vars.size() == parseCacheEnvSize ? &*parseCache : nullptr;
+}
+
+void EvalState::flushParseCache()
+{
+    if (parseCache)
+        parseCache->flush();
+}
+
 Expr * EvalState::parseExprFromFile(const SourcePath & path, const std::shared_ptr<StaticEnv> & staticEnv)
 {
-    auto buffer = path.resolveSymlinks().readFile();
+    auto resolved = path.resolveSymlinks();
+
+    auto cache = staticEnv == staticBaseEnv ? getParseCache() : nullptr;
+
+    auto decode = [&](std::string_view data) {
+        auto docComments = make_ref<DocCommentMap>();
+        auto result = decodeExpr(data, path, *docComments, mem.exprs, symbols, *staticBaseEnv, positions);
+        addDocComments(path, docComments);
+        return result;
+    };
+
+    /* Files of locked inputs are recognised without reading them. Their store path says what they contain. This isn't
+       true if they are read from elsewhere (such as the working directory of a repository), where they can change, or
+       if the store path was made up. */
+    std::optional<ParseCache::Key> fileKey;
+    auto isWritten = [&] {
+        /* Otherwise `getPhysicalPath()` would wait for it. */
+        auto storePath = store->maybeToStorePath(resolved.path);
+        return storePath && !asyncPathWriter->getContents(storePath->first);
+    };
+    if (cache && resolved.accessor == rootFS && !settings.lazyTrees && isWritten())
+        if (auto st = resolved.maybeLstat(); st && st->type == SourceAccessor::tRegular)
+            if (auto physicalPath = resolved.getPhysicalPath();
+                !physicalPath || store->isInStore(physicalPath->string()))
+                if (auto fingerprint = resolved.accessor->getFingerprint(resolved.path).second) {
+                    fileKey = cache->keyOfFile(*fingerprint, resolved.path);
+                    if (auto data = cache->find(*fileKey, *mem.exprs.alloc.resource()))
+                        return decode(*data);
+                }
+
+    auto buffer = resolved.readFile();
+
+    std::optional<ParseCache::Key> contentsKey;
+    if (cache) {
+        contentsKey = cache->keyOfContents(buffer);
+        if (fileKey)
+            cache->addFile(*fileKey, *contentsKey);
+        if (auto data = cache->find(*contentsKey, *mem.exprs.alloc.resource()))
+            return decode(*data);
+    }
+
     // readFile hopefully have left some extra space for terminators
     buffer.append("\0\0", 2);
-    return parse(buffer.data(), buffer.size(), Pos::Origin(path), path.parent(), staticEnv);
+
+    ParserRecord record;
+    auto result =
+        parse(buffer.data(), buffer.size(), Pos::Origin(path), path.parent(), staticEnv, cache ? &record : nullptr);
+    if (cache)
+        cache->add(*contentsKey, *result, std::move(record), symbols);
+    return result;
 }
 
 Expr * EvalState::parseExprFromString(
@@ -3939,24 +4030,33 @@ Expr * EvalState::parse(
     size_t length,
     Pos::Origin origin,
     const SourcePath & basePath,
-    const std::shared_ptr<StaticEnv> & staticEnv)
+    const std::shared_ptr<StaticEnv> & staticEnv,
+    ParserRecord * record)
 {
     auto tmpDocComments = make_ref<DocCommentMap>();
 
     auto result = parseExprFromBuf(
-        text, length, origin, basePath, mem.exprs, symbols, settings, positions, *tmpDocComments, rootFS);
+        text, length, origin, basePath, mem.exprs, symbols, settings, positions, *tmpDocComments, rootFS, record);
 
     result->bindVars(*this, staticEnv);
 
+    if (record)
+        record->docComments = *tmpDocComments;
+
     if (auto sourcePath = std::get_if<SourcePath>(&origin))
-        /* A single file might appear multiple times in PosTable if it's
-           parsed by scopedImport. If we are the first then emplace into the map, otherwise
-           copy our positions into the existing map. */
-        positionToDocComment->emplace_or_visit(*sourcePath, tmpDocComments, [&tmpDocComments](auto & kv) {
-            kv.second->insert(tmpDocComments->begin(), tmpDocComments->end());
-        });
+        addDocComments(*sourcePath, tmpDocComments);
 
     return result;
+}
+
+void EvalState::addDocComments(const SourcePath & path, ref<DocCommentMap> docComments)
+{
+    /* A single file might appear multiple times in PosTable if it's
+       parsed by scopedImport. If we are the first then emplace into the map, otherwise
+       copy our positions into the existing map. */
+    if (!docComments->empty())
+        positionToDocComment->emplace_or_visit(
+            path, docComments, [&](auto & kv) { kv.second->insert(docComments->begin(), docComments->end()); });
 }
 
 ExprAttrs * EvalState::parseReplBindings(
@@ -4044,6 +4144,9 @@ void EvalState::waitForPath(const SingleDerivedPath & path)
 void EvalState::waitForAllPaths()
 {
     asyncPathWriter->waitForAllPaths();
+    /* This is often followed by builds that take long. */
+    if (parseCache)
+        parseCache->flush(1 << 20);
 }
 
 void EvalState::waitForSources()

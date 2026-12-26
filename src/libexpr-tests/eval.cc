@@ -242,6 +242,7 @@ public:
             EvalSettings settings{readOnlyMode};
             settings.pureEval = true;
             settings.restrictEval = true;
+            settings.parseCacheSize = 0;
             return settings;
         })
     {

@@ -162,6 +162,31 @@ lexer_tab = custom_target(
   install_dir : get_option('includedir') / 'nix',
 )
 
+# Everything that determines how a file is parsed, and how the result is stored in the parse cache.
+parse_cache_format = custom_target(
+  input : [
+    'expr-encoding.cc',
+    'include/nix/expr/expr-encoding.hh',
+    'include/nix/expr/nixexpr.hh',
+    'include/nix/expr/parser-state.hh',
+    'lexer-helpers.cc',
+    'lexer.l',
+    'nixexpr.cc',
+    'parse-cache.cc',
+    'parser.cc',
+    'parser.y',
+  ],
+  output : 'parse-cache-format.gen.inc',
+  capture : true,
+  command : [
+    'sh',
+    '-c',
+    '''echo 'R"('; cat "$@" | sha256sum; echo ')"' ''',
+    'sh',
+    '@INPUT@',
+  ],
+)
+
 sources = files(
   'attr-path.cc',
   'attr-set.cc',
@@ -180,6 +205,7 @@ sources = files(
   'json-to-value.cc',
   'nixexpr.cc',
   'parallel-eval.cc',
+  'parse-cache.cc',
   'paths.cc',
   'primops.cc',
   'print-ambiguous.cc',
@@ -254,6 +280,7 @@ this_library = library(
   'nixexpr',
   sources,
   config_priv_h,
+  parse_cache_format,
   parser_tab[1],
   lexer_tab[1],
   dependencies : deps_public + deps_private + deps_public_no_pkgconfig + deps_private_no_pkgconfig,

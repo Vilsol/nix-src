@@ -663,6 +663,8 @@ static void main_nix_build(int argc, char ** argv)
 
         auto argPtrs = stringsToCharPtrs(args);
 
+        state->flushParseCache();
+
         restoreProcessContext();
 
         /* We're about to exec, so end and export any telemetry. */
