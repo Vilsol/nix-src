@@ -16,18 +16,33 @@
 > parser, JSON and regular expressions are faster, sources are added to the store in the background, binary caches are asked at the same time,
 > and threads that wait for each other in a circle are reported instead of hanging. See the commits for details and measurements.
 >
-> **Since December 26, 2026:** parsed files are kept in `~/.cache/nix/parse-cache-v1` (at most 256 MiB, setting `parse-cache-size`, 0 turns it
-> off), a flake is evaluated while its source is still being sent to the daemon, and sandboxes with thousands of inputs are set up and deleted
-> faster. Evaluating a (smaller) NixOS configuration takes another 14% less time, 2.0 instead of 2.3 s, and small builds after a change of it
-> about 30% less.
+> **Since December 26, 2026:**
+>
+> - Parsed files are kept in `~/.cache/nix/parse-cache-v1` (at most 256 MiB, setting `parse-cache-size`, 0 turns it off), and a flake is
+>   evaluated while its source is still being sent to the daemon.
+> - The daemon keeps the hashes of derivations in a new table of its database, `DrvHashesV1`, instead of computing them again for every
+>   connection. Other versions of Nix ignore the table. The first change after installing this version still takes the old time.
+> - Sandboxes with thousands of inputs are reused from build to build, and outputs are read once instead of three times.
+> - `nix flake update` fetches all inputs at the same time, with half as many requests to GitHub: 9.9 instead of 43.9 s for 24 inputs. It
+>   needs more memory for that, up to 1 GB.
+>
+> `nix build` of a NixOS desktop system after a change, compared with the version of this fork from December 25, 3 cores:
+>
+> | Changed | Before | Now |
+> |---|---|---|
+> | nothing that matters | 2.6 s | 2.1 s |
+> | a variable | 4.9 s | 3.0 s |
+> | a service | 6.0 s | 3.8 s |
+> | a package | 9.8 s | 5.9 s |
 >
 > **Tested:** 66,000 derivations of Nixpkgs and a NixOS configuration are the same as with 3.26.0, as are values and errors of some 10,000 random
-> programs. Unit and functional tests pass. Not tested: macOS, S3 stores.
+> programs. Unit and functional tests pass, also in a virtual machine
+> with Linux 6.1 and 6.18. Not tested: macOS, S3 stores, file systems other than ext4.
 >
 > **Known differences:** errors about sources that can't be written come later. Calls through `mapAttrs` nest less deeply, which changes some
 > error traces and when `max-call-depth` is reached. Debug and trace output of internal steps can differ.
 >
-> The changes were written with the help of AI (see `Assisted-by` in the commits).
+> The changes were written with the help of AI.
 
 <p align="center">
   <a href="https://determinate.systems" target="_blank"><img src="https://raw.githubusercontent.com/determinatesystems/.github/main/.github/banner.jpg"></a>
