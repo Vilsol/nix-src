@@ -284,6 +284,19 @@ public:
     void queryPathInfoUncached(
         const StorePath & path, Callback<std::shared_ptr<const ValidPathInfo>> callback) noexcept override;
 
+    using Store::computeFSClosure;
+
+    /**
+     * Faster than the generic one, which is made for stores that can
+     * answer several queries at a time.
+     */
+    void computeFSClosure(
+        const StorePathSet & paths,
+        StorePathSet & out,
+        bool flipDirection,
+        bool includeOutputs,
+        bool includeDerivers) override;
+
     void queryReferrers(const StorePath & path, StorePathSet & referrers) override;
 
     StorePathSet queryValidDerivers(const StorePath & path) override;

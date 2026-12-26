@@ -27,6 +27,7 @@
 #include "nix/util/system-error.hh"
 
 #include <algorithm>
+#include <boost/unordered/unordered_flat_set.hpp>
 #include <cstring>
 
 #include <memory>
@@ -859,6 +860,39 @@ uint64_t LocalStore::addValidPath(State & state, const ValidPathInfo & info, con
     }
 
     return id;
+}
+
+void LocalStore::computeFSClosure(
+    const StorePathSet & paths, StorePathSet & out, bool flipDirection, bool includeOutputs, bool includeDerivers)
+{
+    if (flipDirection || includeOutputs || includeDerivers)
+        return Store::computeFSClosure(paths, out, flipDirection, includeOutputs, includeDerivers);
+
+    boost::unordered_flat_set<StorePath, std::hash<StorePath>> seen;
+    std::vector<std::shared_ptr<const ValidPathInfo>> todo;
+
+    auto visit = [&](const StorePath & path, bool mustBeValid) {
+        if (!seen.insert(path).second)
+            return;
+        /* Without the promise that queryPathInfo() needs. */
+        auto cached = queryPathInfoFromClientCache(path);
+        auto info = cached ? *cached : maybeQueryPathInfo(path);
+        if (info)
+            todo.push_back(std::move(info));
+        else if (mustBeValid)
+            throw InvalidPath("path '%s' is not valid", printStorePath(path));
+    };
+
+    for (auto & path : paths)
+        visit(path, false);
+
+    while (!todo.empty()) {
+        auto info = todo.back();
+        todo.pop_back();
+        out.insert(info->path);
+        for (auto & reference : info->references)
+            visit(reference, true);
+    }
 }
 
 void LocalStore::queryPathInfoUncached(
