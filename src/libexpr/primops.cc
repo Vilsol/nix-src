@@ -2032,13 +2032,6 @@ static void derivationStrictInternal(
             .debugThrow();
     }
 
-    /* Blank for now, filled in below. */
-    for (auto & i : outputs) {
-        if (!isSubmittingOutputs)
-            drv.env[i] = "";
-        drv.outputs.insert_or_assign(i, DerivationOutput::Deferred{});
-    }
-
     if (outputHash) {
         /* Handle fixed-output derivations.
 
@@ -2100,6 +2093,11 @@ static void derivationStrictInternal(
            environment variables have an empty value.  This ensures
            that changes in the set of output names do get reflected in
            the hash. */
+        for (auto & i : outputs) {
+            drv.env[i] = "";
+            drv.outputs.insert_or_assign(i, DerivationOutput::Deferred{});
+        }
+
         if (structuredAttrs)
             /* Only the derivation options are needed as a tree. */
             for (auto & i : variables)
