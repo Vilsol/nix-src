@@ -412,6 +412,37 @@ static void doBind(
     }
 }
 
+/**
+ * Bind-mount a directory or regular file onto a new name in an open
+ * directory, with far fewer system calls than doBind().
+ *
+ * @return false if doBind() has to do it.
+ */
+static bool tryBindIn(const std::filesystem::path & source, Descriptor parentFd, const char * name)
+{
+    AutoCloseFD treeFd =
+        ::open_tree(AT_FDCWD, source.c_str(), OPEN_TREE_CLONE | AT_RECURSIVE | OPEN_TREE_CLOEXEC | AT_SYMLINK_NOFOLLOW);
+    if (!treeFd)
+        return false;
+
+    auto st = nix::fstat(treeFd.get());
+    if (S_ISDIR(st.st_mode)) {
+        if (::mkdirat(parentFd, name, 0777) == -1)
+            return false;
+    } else if (S_ISREG(st.st_mode)) {
+        AutoCloseFD destFd = ::openat(parentFd, name, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0666);
+        if (!destFd)
+            return false;
+    } else
+        return false;
+
+    if (::move_mount(treeFd.get(), "", parentFd, name, MOVE_MOUNT_F_EMPTY_PATH) == -1)
+        throw SysError(
+            "bind mount from %1% to %2% failed", PathFmt(source), PathFmt(descriptorToPath(parentFd) / name));
+
+    return true;
+}
+
 static const std::filesystem::path procPath = "/proc";
 
 void LinuxDerivationBuilder::enterChroot()
@@ -847,9 +878,27 @@ void ChrootLinuxDerivationBuilder::enterChroot()
     /* Bind-mount all the directories from the "host"
        filesystem that we want in the chroot
        environment. */
+    AutoCloseFD chrootStoreDirFd;
     for (auto & i : pathsInChroot) {
         if (i.second.source == "/proc")
             continue; // backwards compatibility
+
+        /* The inputs. There can be thousands of them. */
+        if (std::string_view path = i.first.native(); path.size() > store->storeDir.size() + 1
+                                                      && path.starts_with(store->storeDir)
+                                                      && path[store->storeDir.size()] == '/') {
+            auto name = path.substr(store->storeDir.size() + 1);
+            /* Not earlier, since something else could be mounted there. */
+            if (!chrootStoreDirFd)
+                chrootStoreDirFd = valueOr(
+                    openFileEnsureBeneathNoSymlinks(
+                        chrootRootDirFd.get(),
+                        OsCanonPath{CanonPath(store->storeDir)},
+                        O_RDONLY | O_DIRECTORY | O_CLOEXEC),
+                    NIX_THROW_NATIVE_SYS_ERROR_HANDLER("opening directory %s", PathFmt(chrootStoreDir)));
+            if (name.find('/') == name.npos && tryBindIn(i.second.source, chrootStoreDirFd.get(), name.data()))
+                continue;
+        }
 #if HAVE_EMBEDDED_SANDBOX_SHELL
         if (i.second.source == "__embedded_sandbox_shell__") {
             static constexpr unsigned char sh[] = {
