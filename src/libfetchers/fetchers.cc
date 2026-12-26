@@ -394,15 +394,16 @@ std::pair<ref<SourceAccessor>, Input> Input::getAccessorUnchecked(const Settings
     if (inTest)
         std::this_thread::sleep_for(std::chrono::seconds(1));
 
-    /* See if the input is in the cache of the fetcher. */
-    try {
-        if (auto res = scheme->getAccessor(settings, store, *this, true))
-            return fixupAccessor(res->first, std::move(res->second));
-    } catch (...) {
-    }
-
-    /* If not, try to substitute the input. */
     if (storePath) {
+        /* See if the input is in the cache of the fetcher. If it can't be substituted, the normal fetch below does the
+           same, and there is no reason to ask a server twice. */
+        try {
+            if (auto res = scheme->getAccessor(settings, store, *this, true))
+                return fixupAccessor(res->first, std::move(res->second));
+        } catch (...) {
+        }
+
+        /* If not, try to substitute the input. */
         try {
             store.getBuilder()->ensurePath(*storePath);
             return makeStoreAccessor();
