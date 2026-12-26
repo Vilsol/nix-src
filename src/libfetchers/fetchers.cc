@@ -340,10 +340,12 @@ std::pair<ref<SourceAccessor>, Input> Input::getAccessorUnchecked(const Settings
         // can reuse the existing nar instead of copying the unpacked
         // input back into the store on every evaluation.
         if (accessor->fingerprint) {
-            settings.getCache()->upsert(
-                makeSourcePathToHashCacheKey(
-                    *accessor->fingerprint, ContentAddressMethod::Raw::NixArchive, CanonPath::root),
-                {{"hash", store.queryPathInfo(*storePath)->narHash.to_string(HashFormat::SRI, true)}});
+            auto key = makeSourcePathToHashCacheKey(
+                *accessor->fingerprint, ContentAddressMethod::Raw::NixArchive, CanonPath::root);
+            fetchers::Attrs value{{"hash", store.queryPathInfo(*storePath)->narHash.to_string(HashFormat::SRI, true)}};
+            /* It's usually there, and looking it up is faster than writing it again. */
+            if (settings.getCache()->lookup(key) != value)
+                settings.getCache()->upsert(key, value);
         }
 
         accessor->provenance = std::make_shared<TreeProvenance>(*this);
@@ -361,7 +363,8 @@ std::pair<ref<SourceAccessor>, Input> Input::getAccessorUnchecked(const Settings
        `lastModified`) that the "real" fetcher would return. */
     if (storePath) {
         store.addTempRoot(*storePath);
-        if (store.isValidPath(*storePath)) {
+        /* Unlike `isValidPath()`, this remembers everything that we ask for below. */
+        if (store.maybeQueryPathInfo(*storePath)) {
             debug("using input '%s' in '%s'", to_string(), store.printStorePath(*storePath));
             return makeStoreAccessor();
         }
