@@ -36,6 +36,8 @@ struct AsyncPathWriterImpl : AsyncPathWriter
     {
         std::vector<Item> items;
         std::unordered_map<StorePath, std::shared_future<void>> futures;
+        /* See `getContents()`. */
+        std::unordered_map<StorePath, std::shared_ptr<SourceAccessor>> contents;
         /* The number of items queued so far, and the number of those
            that have been written (or have failed). Items are written
            in the order they were queued. */
@@ -97,6 +99,9 @@ struct AsyncPathWriterImpl : AsyncPathWriter
                 bool ensured = false;
 
                 try {
+                    /* Until the error has been reported, don't send what may refer to a missing source. */
+                    if (ensureFailed && firstError)
+                        std::rethrow_exception(firstError);
                     writePaths(items, ensured);
                     for (auto & item : items)
                         item.promise.set_value();
@@ -113,6 +118,8 @@ struct AsyncPathWriterImpl : AsyncPathWriter
                 {
                     auto state(state_.lock());
                     state->written = batchEnd;
+                    for (auto & item : items)
+                        state->contents.erase(item.storePath);
                     state->size -= batchSize;
                     if (error && !state->error)
                         state->error = error;
@@ -169,6 +176,18 @@ struct AsyncPathWriterImpl : AsyncPathWriter
         return storePath;
     }
 
+    static bool hasFailed(const std::shared_future<void> & future)
+    {
+        if (future.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            return false;
+        try {
+            future.get();
+            return false;
+        } catch (...) {
+            return true;
+        }
+    }
+
     /**
      * Whether a path is queued or has been written. If writing it has
      * failed, forget that, so that it can be tried again.
@@ -178,13 +197,11 @@ struct AsyncPathWriterImpl : AsyncPathWriter
         auto i = state.futures.find(path);
         if (i == state.futures.end())
             return false;
-        if (i->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
-            try {
-                i->second.get();
-            } catch (...) {
-                state.futures.erase(i);
-                return false;
-            }
+        if (hasFailed(i->second)) {
+            state.futures.erase(i);
+            nrPending--;
+            return false;
+        }
         return true;
     }
 
@@ -203,7 +220,11 @@ struct AsyncPathWriterImpl : AsyncPathWriter
         wakeupCV.notify_all();
     }
 
-    void ensurePath(const StorePath & path, std::function<StorePath()> add, uint64_t size) override
+    void ensurePath(
+        const StorePath & path,
+        std::function<StorePath()> add,
+        uint64_t size,
+        std::shared_ptr<SourceAccessor> contents) override
     {
         auto state(state_.lock());
 
@@ -214,7 +235,20 @@ struct AsyncPathWriterImpl : AsyncPathWriter
             return;
 
         state->size += size;
+        if (contents)
+            state->contents.emplace(path, std::move(contents));
         enqueue(*state, Item{.storePath = path, .hash = Hash::dummy, .repair = NoRepair, .add = std::move(add)});
+    }
+
+    std::shared_ptr<SourceAccessor> getContents(const StorePath & path) override
+    {
+        auto state(state_.lock());
+        return getOr(state->contents, path, nullptr);
+    }
+
+    void forgetContents(const StorePath & path) override
+    {
+        state_.lock()->contents.erase(path);
     }
 
     bool contains(const StorePath & path) override
@@ -259,6 +293,8 @@ struct AsyncPathWriterImpl : AsyncPathWriter
         state.wait(writtenCV, [&] { return state->written >= target; });
         if (auto error = std::exchange(state->ensureError, nullptr)) {
             ensureFailed = false;
+            /* The error is reported now, so they can be tried again. */
+            nrPending -= std::erase_if(state->futures, [](auto & i) { return hasFailed(i.second); });
             std::rethrow_exception(error);
         }
     }

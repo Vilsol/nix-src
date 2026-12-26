@@ -93,6 +93,7 @@ struct CmdEval : MixJSON, InstallableValueCommand, MixReadOnlyOption
             v = vRes;
         }
 
+        /* Whoever reads the result may use the store paths in it at once, so all sources must have been written. */
         if (writeTo) {
             /* `RestoreSink` creates everything relative to descriptors,
                refusing to overwrite anything or follow symlinks. */
@@ -123,6 +124,7 @@ struct CmdEval : MixJSON, InstallableValueCommand, MixReadOnlyOption
                 if (depth >= narMaxDepth)
                     throw Error("attribute set nesting exceeds maximum depth of %d", narMaxDepth);
                 state->forceValue(v, pos);
+                state->waitForSources();
                 if (v.type() == nString) {
                     // FIXME: disallow strings with contexts?
                     sink.createRegularFile(path, [&](CreateRegularFileSink & crf) { crf(v.string_view()); });
@@ -150,20 +152,24 @@ struct CmdEval : MixJSON, InstallableValueCommand, MixReadOnlyOption
 
         else if (raw) {
             logger->stop();
-            writeFull(
-                getStandardOutput(),
-                state->devirtualize(
-                    *state->coerceToString(noPos, *v, context, "while generating the eval command output"), context));
+            auto s = state->devirtualize(
+                *state->coerceToString(noPos, *v, context, "while generating the eval command output"), context);
+            state->waitForSources();
+            writeFull(getStandardOutput(), s);
         }
 
         else if (json) {
             // FIXME: use printJSON
             auto j = printValueAsJSON(*state, true, *v, pos, context, false);
-            logger->cout(state->devirtualize(outputPretty ? j.dump(2) : j.dump(), context));
+            auto s = state->devirtualize(outputPretty ? j.dump(2) : j.dump(), context);
+            state->waitForSources();
+            logger->cout(s);
         }
 
         else {
-            logger->cout("%s", ValuePrinter(*state, *v, PrintOptions{.force = true, .derivationPaths = true}));
+            auto s = fmt("%s", ValuePrinter(*state, *v, PrintOptions{.force = true, .derivationPaths = true}));
+            state->waitForSources();
+            logger->cout(s);
         }
 
         if (drvLink) {

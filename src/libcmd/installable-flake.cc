@@ -89,6 +89,7 @@ DerivedPathsWithInfo InstallableFlake::toDerivedPaths()
 
     auto drvPath = attr->forceDerivation();
     state->waitForPath(drvPath);
+    state->waitForSources();
 
     std::optional<NixInt::Inner> priority;
 

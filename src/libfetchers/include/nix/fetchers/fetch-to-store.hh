@@ -41,6 +41,21 @@ std::pair<StorePath, Hash> fetchToStore2(
     RepairFlag repair = NoRepair,
     AsyncPathWriter * writer = nullptr);
 
+/**
+ * Like `fetchToStore2()`, but read the source into memory and let `writer`
+ * send it to the store. Until that is done, `writer` gives access to the
+ * copy in memory, see `AsyncPathWriter::getContents()`.
+ *
+ * @return nothing if the source is too big for this, or if its hash is
+ * known already, so that it's probably in the store.
+ */
+std::optional<std::pair<StorePath, Hash>> fetchToStoreLater(
+    const fetchers::Settings & settings,
+    Store & store,
+    const SourcePath & path,
+    std::string_view name,
+    AsyncPathWriter & writer);
+
 fetchers::Cache::Key
 makeSourcePathToHashCacheKey(std::string_view fingerprint, ContentAddressMethod method, const CanonPath & path);
 

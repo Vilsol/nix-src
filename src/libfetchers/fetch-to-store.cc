@@ -3,8 +3,10 @@
 #include "nix/fetchers/fetch-settings.hh"
 #include "nix/store/async-path-writer.hh"
 #include "nix/store/globals.hh"
+#include "nix/store/local-fs-store.hh"
 #include "nix/util/environment-variables.hh"
 #include "nix/util/logging.hh"
+#include "nix/util/nar-accessor.hh"
 
 #include <boost/unordered/concurrent_flat_map.hpp>
 
@@ -233,6 +235,104 @@ std::pair<StorePath, Hash> fetchToStore2(
             std::make_tuple(storePath, hash, writer && writer->contains(storePath) ? FetchMode::DryRun : mode));
 
     return {storePath, hash};
+}
+
+std::optional<std::pair<StorePath, Hash>> fetchToStoreLater(
+    const fetchers::Settings & settings,
+    Store & store,
+    const SourcePath & path,
+    std::string_view name,
+    AsyncPathWriter & writer)
+{
+    constexpr size_t maxSize = 64 * 1024 * 1024;
+    constexpr auto method = ContentAddressMethod::Raw::NixArchive;
+
+    /* Others may not support this at all, which should be found out now. */
+    if (nix::settings.warnLargePathThreshold || isDerivation(name) || !dynamic_cast<LocalFSStore *>(&store))
+        return std::nullopt;
+
+    auto srcToStoreKey =
+        std::make_tuple(path.accessor->number, path.path, ContentAddressMethod(method).raw, std::string(name));
+    if (auto known = getConcurrent(settings.srcToStore->cache, srcToStoreKey)) {
+        auto & [storePath, hash, _] = *known;
+        if (!writer.contains(storePath))
+            return std::nullopt;
+        /* This happens after the lock file of a flake has been written. The store path stays the same, but the
+           evaluation has to see the new file, which our copy doesn't have. */
+        writer.forgetContents(storePath);
+        return {{storePath, hash}};
+    }
+
+    auto [subpath, fingerprint] = path.accessor->getFingerprint(path.path);
+    std::optional<fetchers::Cache::Key> cacheKey;
+    if (fingerprint) {
+        cacheKey = makeSourcePathToHashCacheKey(*fingerprint, method, subpath);
+        if (settings.getCache()->lookup(*cacheKey))
+            return std::nullopt;
+    }
+
+    Activity act(
+        *logger,
+        lvlChatty,
+        "CopySourcePath",
+        std::to_array<std::pair<std::string_view, Logger::Field>>({
+            {"nix.source.path", path.to_string()},
+        }),
+        fmt("copying '%s' to the store", path));
+
+    struct TooBig
+    {};
+
+    auto nar = std::make_shared<std::string>();
+    HashSink hashSink{HashAlgorithm::SHA256};
+    LambdaSink sink([&](std::string_view data) {
+        if (nar->size() + data.size() > maxSize)
+            throw TooBig{};
+        hashSink(data);
+        nar->append(data);
+    });
+    try {
+        path.dumpPath(sink);
+    } catch (TooBig &) {
+        return std::nullopt;
+    }
+    auto hash = hashSink.finish().hash;
+
+    auto storePath = store.makeFixedOutputPathFromCA(name, ContentAddressWithReferences::fromParts(method, hash, {}));
+
+    /* If there is no daemon, say so now. The writer would only fail later. */
+    store.connect();
+
+    StringSource source(*nar);
+    auto contents = makeLazyNarAccessor(parseNarListing(source), [nar](uint64_t offset, uint64_t length, Sink & sink) {
+        sink(std::string_view(*nar).substr(offset, length));
+    });
+
+    writer.ensurePath(
+        storePath,
+        [&store, nar, name = std::string(name), method, provenance = path.getProvenance()]() {
+            StringSource source(*nar);
+            return store.addToStoreFromDump(
+                source,
+                name,
+                FileSerialisationMethod::NixArchive,
+                method,
+                HashAlgorithm::SHA256,
+                {},
+                NoRepair,
+                provenance);
+        },
+        nar->size(),
+        contents.get_ptr());
+
+    if (cacheKey)
+        settings.getCache()->upsert(*cacheKey, {{"hash", hash.to_string(HashFormat::SRI, true)}});
+
+    settings.srcToStore->cache.insert_or_assign(srcToStoreKey, std::make_tuple(storePath, hash, FetchMode::DryRun));
+
+    act.result(resFetchToStore, store.printStorePath(storePath));
+
+    return {{storePath, hash}};
 }
 
 } // namespace nix

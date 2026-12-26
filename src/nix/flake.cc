@@ -60,7 +60,10 @@ FlakeRef FlakeCommand::getFlakeRef()
 
 flake::LockedFlake FlakeCommand::lockFlake()
 {
-    return flake::lockFlake(flakeSettings, *getEvalState(), getFlakeRef(), lockFlags);
+    auto res = flake::lockFlake(flakeSettings, *getEvalState(), getFlakeRef(), lockFlags);
+    /* These commands use the store path of the flake without evaluating anything. */
+    getEvalState()->waitForSources();
+    return res;
 }
 
 std::vector<FlakeRef> FlakeCommand::getFlakeRefsForCompletion()

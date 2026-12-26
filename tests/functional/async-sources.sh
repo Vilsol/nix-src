@@ -83,6 +83,51 @@ for i in $(seq 5); do
         | grepQuiet "is not supported by store 'dummy://'"
 done
 
+# Flakes are evaluated while their source is still being written. It's big,
+# so that this takes a while.
+flake=$TEST_ROOT/pending
+mkdir -p "$flake/dir"
+ln -s text "$flake/dir/link"
+dd if=/dev/urandom of="$flake/big" bs=1M count=30 2> /dev/null
+cat > "$flake/flake.nix" <<EOF
+{
+  outputs = { self }: {
+    read = map builtins.readFile [ ./dir/text ./dir/link "\${self}/dir/text" (builtins.unsafeDiscardStringContext "\${self}/dir/link") ];
+    types = [ (builtins.readDir ./dir) (builtins.readFileType ./dir) ];
+    exists = map builtins.pathExists [ ./dir/link ./dir/nothing "\${self}/nothing/text" ];
+    missing = builtins.readFile ./dir/nothing;
+    path = self.outPath;
+    drv = derivation { name = "d"; system = "x"; builder = "/bin/sh"; args = [ self ]; };
+  };
+}
+EOF
+for i in $(seq 3); do
+    echo "$i" > "$flake/dir/text"
+    [[ $(nix eval --json "path:$flake#read" | jq -c .) = "[\"$i\\n\",\"$i\\n\",\"$i\\n\",\"$i\\n\"]" ]]
+    echo "$i a" > "$flake/dir/text"
+    [[ $(nix eval --json "path:$flake#types" | jq -c .) = '[{"link":"symlink","text":"regular"},"directory"]' ]]
+    echo "$i b" > "$flake/dir/text"
+    [[ $(nix eval --json "path:$flake#exists") = '[true,false,false]' ]]
+    echo "$i c" > "$flake/dir/text"
+    expectStderr 1 nix eval "path:$flake#missing" | grepQuiet "/dir/nothing' does not exist"
+
+    # The source is there when the command has finished.
+    echo "$i d" > "$flake/dir/text"
+    path=$(nix eval --raw "path:$flake#path")
+    [[ $(cat "$path/dir/text") = "$i d" ]]
+    echo "$i e" > "$flake/dir/text"
+    path=$(nix flake metadata --json "path:$flake" | jq -r .path)
+    [[ $(cat "$path/dir/text") = "$i e" ]]
+    echo "$i f" > "$flake/dir/text"
+    drv=$(nix path-info --derivation "path:$flake#drv")
+    nix-store --query --references "$drv" | grepQuiet -- '-source$'
+done
+
+# Without a daemon, the error is the same as if we had waited for it.
+echo x > "$flake/dir/text"
+NIX_REMOTE=daemon NIX_DAEMON_SOCKET_PATH=$TEST_ROOT/nothing expectStderr 1 nix eval "path:$flake#read" \
+    | grepQuiet "cannot connect to socket"
+
 # An evaluation that fails still writes what it has queued.
 flake=$TEST_ROOT/flake
 mkdir -p "$flake/src"

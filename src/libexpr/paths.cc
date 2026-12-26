@@ -1,3 +1,4 @@
+#include "nix/store/async-path-writer.hh"
 #include "nix/store/store-api.hh"
 #include "nix/expr/eval.hh"
 #include "nix/util/mounted-source-accessor.hh"
@@ -25,6 +26,9 @@ SourcePath EvalState::storePath(const StorePath & path)
 StorePath EvalState::devirtualize(const StorePath & path, StringMap * rewrites)
 {
     if (auto mount = storeFS->getMount(CanonPath(store->printStorePath(path)))) {
+        /* Then it already is the real path, see `fetchToStoreLater()`. */
+        if (asyncPathWriter->contains(path))
+            return path;
         auto storePath = fetchToStore(
             fetchSettings,
             *store,
@@ -81,13 +85,21 @@ StorePath EvalState::mountInput(
     bool requireLockable,
     bool forceNarHash)
 {
-    auto storePath = settings.lazyTrees
-                         ? StorePath::random(input.getName())
-                         : fetchToStore(fetchSettings, *store, accessor, FetchMode::Copy, input.getName());
+    std::optional<Hash> _narHash;
+
+    auto storePath = [&]() {
+        if (settings.lazyTrees)
+            return StorePath::random(input.getName());
+        /* A source that has been edited since the last time is always sent to the store, so don't wait for that. */
+        if (!settings.isReadOnly())
+            if (auto later = fetchToStoreLater(fetchSettings, *store, accessor, input.getName(), *asyncPathWriter)) {
+                _narHash = later->second;
+                return later->first;
+            }
+        return fetchToStore(fetchSettings, *store, accessor, FetchMode::Copy, input.getName());
+    }();
 
     allowPath(storePath); // FIXME: should just whitelist the entire virtual store
-
-    std::optional<Hash> _narHash;
 
     auto getNarHash = [&]() {
         if (!_narHash) {

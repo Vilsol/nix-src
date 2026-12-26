@@ -49,6 +49,8 @@ RemoteStore::RemoteStore(const Config & config)
                   auto conn = openConnectionWrapper();
                   try {
                       initConnection(*conn);
+                  } catch (Interrupted &) {
+                      throw;
                   } catch (...) {
                       failed = true;
                       throw;
@@ -80,6 +82,8 @@ ref<RemoteStore::Connection> RemoteStore::openConnectionWrapper()
     }
     try {
         return openConnection();
+    } catch (Interrupted &) {
+        throw;
     } catch (...) {
         failed = true;
         throw;

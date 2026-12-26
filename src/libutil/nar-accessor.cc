@@ -115,7 +115,15 @@ public:
 
         DirEntries res;
         for (const auto & [name, child] : dir->entries)
-            res.insert_or_assign(name, std::nullopt);
+            res.insert_or_assign(
+                name,
+                std::visit(
+                    overloaded{
+                        [](const NarListing::Regular &) { return Type::tRegular; },
+                        [](const NarListing::Directory &) { return Type::tDirectory; },
+                        [](const NarListing::Symlink &) { return Type::tSymlink; },
+                    },
+                    child.raw));
 
         return res;
     }

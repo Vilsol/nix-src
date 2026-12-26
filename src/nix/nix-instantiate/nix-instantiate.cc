@@ -53,22 +53,29 @@ void processExpr(
                 vRes = v;
             else
                 state.autoCallFunction(autoArgs, v, vRes);
-            if (output == okRaw)
-                std::cout << state.devirtualize(
+            /* Whoever reads the output may use the store paths in it at once, so wait for the sources before it. */
+            if (output == okRaw) {
+                auto s = state.devirtualize(
                     *state.coerceToString(noPos, vRes, context, "while generating the nix-instantiate output"),
                     context);
+                state.waitForSources();
+                std::cout << s;
+            }
             // We intentionally don't output a newline here. The default PS1 for Bash in NixOS starts with a newline
             // and other interactive shells like Zsh are smart enough to print a missing newline before the prompt.
             else if (output == okXML) {
                 std::ostringstream s;
                 printValueAsXML(state, strict, location, vRes, s, context, noPos);
+                state.waitForSources();
                 std::cout << state.devirtualize(s.str(), context);
             } else if (output == okJSON) {
                 auto j = printValueAsJSON(state, strict, vRes, v.determinePos(noPos), context);
+                state.waitForSources();
                 std::cout << state.devirtualize(j.dump(), context) << std::endl;
             } else {
                 if (strict)
                     state.forceValueDeep(vRes);
+                state.waitForSources();
                 std::set<const void *> seen;
                 printAmbiguous(state, vRes, std::cout, &seen);
                 std::cout << std::endl;

@@ -314,47 +314,94 @@ struct PendingPathsSourceAccessor : ForwardingSourceAccessor
         displayPrefix.clear();
     }
 
-    const CanonPath & wait(const CanonPath & path)
+    /**
+     * The contents of a store path that has not been written yet, and the
+     * path of `path` in there. If they are not known, wait until it has been
+     * written.
+     */
+    std::optional<std::pair<ref<SourceAccessor>, CanonPath>> getContents(const CanonPath & path)
     {
         std::string_view s = path.abs();
         auto & storeDir = store->storeDir;
         if (s.size() <= storeDir.size() + StorePath::HashLen || !s.starts_with(storeDir) || s[storeDir.size()] != '/')
-            return path;
+            return std::nullopt;
         /* The thread of the writer must not own it even for a moment,
            or else it might have to destroy it and wait for itself. */
         if (AsyncPathWriter::inWriterThread)
-            return path;
+            return std::nullopt;
         if (auto writer = this->writer.lock(); writer && writer->isBusy()) {
             s.remove_prefix(storeDir.size() + 1);
-            if (auto storePath = store->maybeParseStorePath(fmt("%s/%s", storeDir, s.substr(0, s.find('/')))))
+            auto name = s.substr(0, s.find('/'));
+            if (auto storePath = store->maybeParseStorePath(fmt("%s/%s", storeDir, name))) {
+                if (auto contents = writer->getContents(*storePath))
+                    return {{ref<SourceAccessor>(contents), CanonPath(s.substr(name.size()))}};
                 writer->waitForPath(*storePath);
+            }
         }
+        return std::nullopt;
+    }
+
+    /**
+     * Wait for `path` even if its contents are known.
+     */
+    const CanonPath & wait(const CanonPath & path)
+    {
+        if (!AsyncPathWriter::inWriterThread)
+            if (auto writer = this->writer.lock(); writer && writer->isBusy())
+                if (auto storePath = store->maybeToStorePath(path))
+                    writer->waitForPath(storePath->first);
         return path;
+    }
+
+    /**
+     * Like `getContents()`, but only if `path` is of the given type there.
+     * Otherwise the error has to come from `next`.
+     */
+    std::optional<std::pair<ref<SourceAccessor>, CanonPath>> getContents(const CanonPath & path, Type type)
+    {
+        auto contents = getContents(path);
+        if (contents) {
+            auto st = contents->first->maybeLstat(contents->second);
+            if (!st || st->type != type) {
+                wait(path);
+                return std::nullopt;
+            }
+        }
+        return contents;
     }
 
     bool pathExists(const CanonPath & path) override
     {
-        return next->pathExists(wait(path));
-    }
-
-    Stat lstat(const CanonPath & path) override
-    {
-        return next->lstat(wait(path));
+        auto contents = getContents(path);
+        return contents ? contents->first->pathExists(contents->second) : next->pathExists(path);
     }
 
     std::optional<Stat> maybeLstat(const CanonPath & path) override
     {
-        return next->maybeLstat(wait(path));
+        auto contents = getContents(path);
+        return contents ? contents->first->maybeLstat(contents->second) : next->maybeLstat(path);
+    }
+
+    Stat lstat(const CanonPath & path) override
+    {
+        if (auto contents = getContents(path))
+            if (auto st = contents->first->maybeLstat(contents->second))
+                return *st;
+        return next->lstat(wait(path));
     }
 
     void readFile(const CanonPath & path, Sink & sink, fun<void(uint64_t)> sizeCallback) override
     {
-        next->readFile(wait(path), sink, sizeCallback);
+        if (auto contents = getContents(path, tRegular))
+            contents->first->readFile(contents->second, sink, sizeCallback);
+        else
+            next->readFile(path, sink, sizeCallback);
     }
 
     DirEntries readDirectory(const CanonPath & path) override
     {
-        return next->readDirectory(wait(path));
+        auto contents = getContents(path, tDirectory);
+        return contents ? contents->first->readDirectory(contents->second) : next->readDirectory(path);
     }
 
     void readDirectory(
@@ -366,7 +413,8 @@ struct PendingPathsSourceAccessor : ForwardingSourceAccessor
 
     std::string readLink(const CanonPath & path) override
     {
-        return next->readLink(wait(path));
+        auto contents = getContents(path, tSymlink);
+        return contents ? contents->first->readLink(contents->second) : next->readLink(path);
     }
 
     std::optional<std::filesystem::path> getPhysicalPath(const CanonPath & path) override
@@ -4013,7 +4061,8 @@ void EvalState::waitForSources()
 void EvalState::waitForPath(const SourcePath & path)
 {
     if (path.accessor == rootFS)
-        if (auto storePath = store->maybeToStorePath(path.path))
+        if (auto storePath = store->maybeToStorePath(path.path);
+            storePath && !asyncPathWriter->getContents(storePath->first))
             waitForPath(storePath->first);
 }
 

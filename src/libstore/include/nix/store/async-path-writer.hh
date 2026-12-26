@@ -22,8 +22,25 @@ struct AsyncPathWriter
      * called by another thread, and must return the same path.
      *
      * @param size Size of what `add` keeps in memory.
+     * @param contents Gives access to the contents of the path until it
+     * has been written, see `getContents()`.
      */
-    virtual void ensurePath(const StorePath & path, std::function<StorePath()> add, uint64_t size = 0) = 0;
+    virtual void ensurePath(
+        const StorePath & path,
+        std::function<StorePath()> add,
+        uint64_t size = 0,
+        std::shared_ptr<SourceAccessor> contents = nullptr) = 0;
+
+    /**
+     * The contents of a path that has not been written yet, if they are
+     * known. Then there is no need to wait for the path to read it.
+     */
+    virtual std::shared_ptr<SourceAccessor> getContents(const StorePath & path) = 0;
+
+    /**
+     * From now on, wait until `path` has been written to read it.
+     */
+    virtual void forgetContents(const StorePath & path) = 0;
 
     /**
      * Whether a path has been added. It may not have been written yet.
