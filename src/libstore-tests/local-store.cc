@@ -1,4 +1,5 @@
 #include <boost/unordered/concurrent_flat_map.hpp>
+#include <fstream>
 #include <gtest/gtest.h>
 
 #include "nix/store/derivation/aterm.hh"
@@ -6,8 +7,12 @@
 #include "nix/store/gc-store.hh"
 #include "nix/store/local-store.hh"
 #include "nix/store/globals.hh"
+#include "nix/store/sqlite.hh"
 #include "nix/store/store-open.hh"
+#include "nix/util/configuration.hh"
+#include "nix/util/experimental-features.hh"
 #include "nix/util/file-system.hh"
+#include "nix/util/finally.hh"
 #include "nix/util/serialise.hh"
 
 #include "nix/util/archive.hh"
@@ -499,6 +504,86 @@ TEST_F(LocalStoreDrvHashesTest, contentsNotDeterminedByPath)
     auto last = makeDrv("last", "1", inputs);
     forget();
     store->writeDerivation(last);
+}
+
+TEST_F(LocalStoreDrvHashesTest, hashesAreRemembered)
+{
+    auto a = store->writeDerivation(makeDrv("a", "1"));
+    auto b = store->writeDerivation(makeDrv("b", "1", {a}));
+    auto user1 = makeDrv("user", "1", {b}), user2 = makeDrv("user", "2", {b}), user3 = makeDrv("user", "3", {b});
+    auto wrong = user1;
+    wrong.outputs = user2.outputs;
+    wrong.env = user2.env;
+    wrong.env["x"] = "4";
+
+    forget();
+    store->writeDerivation(user1);
+
+    /* Now the inputs are not read again. */
+    auto aPath = store->toRealPath(a);
+    auto contents = readFile(aPath);
+    std::filesystem::remove(aPath);
+    forget();
+    store->writeDerivation(user2);
+    std::ofstream(aPath) << contents;
+
+    forget();
+    EXPECT_THROW(store->writeDerivation(wrong), Error);
+
+    /* Damaged ones are not used, whether that is obvious or not, and other tables of that name do no harm. */
+    auto change = [&](const std::string & sql) {
+        SQLite db(store->dbDir / "db.sqlite", {.mode = SQLiteOpenMode::NoCreate, .useWAL = true});
+        db.exec(sql);
+    };
+    int n = 0;
+    for (std::string damage :
+         {"update DrvHashesV1 set hash = 'x'",
+          "update DrvHashesV1 set hash = '0000000000000000000000000000000000000000000000000000'",
+          "drop table DrvHashesV1",
+          "drop table if exists DrvHashesV1; create table DrvHashesV1 (drv integer primary key, hash text);"
+          "insert into DrvHashesV1 select id, null from ValidPaths",
+          "drop table DrvHashesV1; create table DrvHashesV1 (drv integer primary key, hash text check (hash = 'x'))",
+          "drop table DrvHashesV1; create table DrvHashesV1 (x)"})
+        for (bool isOpen : {false, true}) {
+            auto user = makeDrv("user", "5" + std::to_string(n++), {b});
+            if (isOpen)
+                forget();
+            change(damage);
+            if (!isOpen)
+                forget();
+            store->writeDerivation(user);
+        }
+
+    change("drop table DrvHashesV1");
+    forget();
+    store->writeDerivation(user3);
+}
+
+TEST_F(LocalStoreDrvHashesTest, featuresAreRequiredEachTime)
+{
+    auto features = experimentalFeatureSettings.experimentalFeatures.get();
+    Finally restore([&]() { experimentalFeatureSettings.experimentalFeatures = features; });
+    experimentalFeatureSettings.experimentalFeatures = {Xp::BLAKE3Hashes};
+
+    Derivation fixed;
+    fixed.name = "fixed";
+    fixed.platform = "x86_64-linux";
+    fixed.builder = "/bin/sh";
+    fixed.env = {{"out", ""}};
+    fixed.outputs.insert_or_assign(
+        "out",
+        DerivationOutput{DerivationOutput::CAFixed{
+            .ca = {.method = ContentAddressMethod::Raw::Flat, .hash = hashString(HashAlgorithm::BLAKE3, "x")}}});
+    fillInOutputPaths(fixed, *store);
+    auto a = store->writeDerivation(fixed);
+    auto b = store->writeDerivation(makeDrv("b", "1", {a}));
+    auto user1 = makeDrv("user", "1", {b}), user2 = makeDrv("user", "2", {b});
+    forget();
+    store->writeDerivation(user1);
+
+    experimentalFeatureSettings.experimentalFeatures = features;
+    forget();
+    EXPECT_THROW(store->writeDerivation(user2), MissingExperimentalFeature);
 }
 
 } // namespace nix

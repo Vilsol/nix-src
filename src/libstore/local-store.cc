@@ -154,6 +154,8 @@ struct LocalStore::State::Stmts
     SQLiteStmt QueryRealisedOutput;
     SQLiteStmt QueryPathFromHashPart;
     SQLiteStmt QueryValidPaths;
+    SQLiteStmt QueryDrvHash;
+    SQLiteStmt AddDrvHash;
     SQLiteStmt QuerySchemaMigration;
 
     /**
@@ -431,6 +433,23 @@ LocalStore::LocalStore(ref<const Config> config)
     // ensure efficient lookup.
     state->stmts->QueryPathFromHashPart.create(state->db, "select path from ValidPaths where path >= ? limit 1;");
     state->stmts->QueryValidPaths.create(state->db, "select path from ValidPaths");
+
+    /* The masked hashes of derivations, which are needed to verify the output paths of those that depend on them. Use
+       another table if the scheme for computing them or their representation changes. It's created by
+       `addDrvHashes()`. */
+    if (!config->readOnly)
+        try {
+            SQLiteStmt queryTable;
+            queryTable.create(state->db, "select 1 from sqlite_master where type = 'table' and name = 'DrvHashesV1';");
+            if (retrySQLite<bool>([&]() { return queryTable.use().next(); })) {
+                state->stmts->QueryDrvHash.create(
+                    state->db, "select h.hash from ValidPaths v join DrvHashesV1 h on h.drv = v.id where v.path = ?;");
+                state->useDrvHashes = true;
+            }
+        } catch (SQLiteError & e) {
+            debug("not using the stored hashes of derivations: %s", e.message());
+        }
+
     if (experimentalFeatureSettings.isEnabled(Xp::CaDerivations)) {
         state->stmts->RegisterRealisedOutput.create(
             state->db,
@@ -867,44 +886,191 @@ static derivation::ReadDerivation dontReadDerivations(const StoreDirConfig & sto
     };
 }
 
-bool LocalStore::loadDrvHashes(const Derivation & drv, StorePathSet & unknownDrvs)
+/**
+ * The text by which `DrvHashesV1` represents the masked hash of `drv`, or nothing if it can't be stored. This includes
+ * everything that needs an experimental feature, since that must be found out again each time.
+ */
+static std::optional<std::string>
+renderMaskedHash(const Derivation & drv, const derivation::masked::MaskedHash & maskedHash)
+{
+    using derivation::masked::MaskedHash;
+
+    if (drv.builder == "builtin:substitute")
+        return std::nullopt;
+
+    if (auto drvHash = std::get_if<MaskedHash::DrvHash>(&maskedHash.raw))
+        return drvHash->to_string(HashFormat::Nix32, false);
+
+    if (auto outputHashes = std::get_if<MaskedHash::CaOutputHashes>(&maskedHash.raw)) {
+        for (auto & [_, output] : drv.outputs) {
+            auto fixed = std::get_if<DerivationOutput::CAFixed>(&output.raw);
+            if (!fixed)
+                return std::nullopt;
+            auto method = fixed->ca.method.raw;
+            auto algo = fixed->ca.hash.algo;
+            if ((method != ContentAddressMethod::Raw::Flat && method != ContentAddressMethod::Raw::NixArchive)
+                || (algo != HashAlgorithm::MD5 && algo != HashAlgorithm::SHA1 && algo != HashAlgorithm::SHA256
+                    && algo != HashAlgorithm::SHA512))
+                return std::nullopt;
+        }
+        Strings res;
+        for (auto & [outputName, outputHash] : *outputHashes)
+            res.push_back(outputName + ":" + outputHash.to_string(HashFormat::Nix32, false));
+        return concatStringsSep(" ", res);
+    }
+
+    return std::nullopt;
+}
+
+static std::optional<derivation::masked::MaskedHash> parseMaskedHash(std::string_view s)
+{
+    auto parseHash = [](std::string_view s) {
+        return Hash::parseExplicitFormatUnprefixed(s, HashAlgorithm::SHA256, HashFormat::Nix32);
+    };
+    try {
+        if (s.find(':') == s.npos)
+            return parseHash(s);
+        derivation::masked::MaskedHash::CaOutputHashes res;
+        for (auto & output : tokenizeString<Strings>(s, " ")) {
+            auto colon = output.find(':');
+            if (colon == output.npos)
+                return std::nullopt;
+            res.insert_or_assign(output.substr(0, colon), parseHash(std::string_view(output).substr(colon + 1)));
+        }
+        return res;
+    } catch (Error &) {
+        return std::nullopt;
+    }
+}
+
+void LocalStore::queryDrvHashes(const StorePathSet & drvPaths)
+{
+    retrySQLite<void>([&]() {
+        auto state(_state->lock());
+        if (!state->useDrvHashes)
+            return;
+        try {
+            SQLiteTxn txn(state->db);
+            for (auto & path : drvPaths) {
+                if (derivation::masked::hashes.contains(path))
+                    continue;
+                auto use(state->stmts->QueryDrvHash.use().apply(printStorePath(path)));
+                if (!use.next() || use.isNull(0))
+                    continue;
+                if (auto hash = parseMaskedHash(use.getStr(0))) {
+                    derivation::masked::hashes.insert_or_assign(path, std::move(*hash));
+                    state->loadedDrvs.insert_or_assign(path, DrvHashState::Storable);
+                }
+            }
+        } catch (SQLiteBusy &) {
+            throw;
+        } catch (SQLiteError & e) {
+            debug("not using the stored hashes of derivations: %s", e.message());
+            state->useDrvHashes = false;
+        }
+    });
+}
+
+void LocalStore::addDrvHashes(State & state, const NewDrvHashes & newHashes)
+{
+    if (newHashes.empty() || !state.storeDrvHashes)
+        return;
+    try {
+        /* This doesn't happen when the store is opened, since that would have to wait for other writers. */
+        state.db.execNoRetry(
+            "create table if not exists DrvHashesV1 ("
+            "drv integer primary key not null, hash text not null, "
+            "foreign key (drv) references ValidPaths(id) on delete cascade);");
+        if (!state.stmts->AddDrvHash.stmt)
+            state.stmts->AddDrvHash.create(
+                state.db,
+                "insert or replace into DrvHashesV1 (drv, hash) select id, ? from ValidPaths where path = ?;");
+        for (auto & [path, hash] : newHashes)
+            state.stmts->AddDrvHash.use().apply(hash).apply(printStorePath(path)).exec();
+    } catch (SQLiteBusy &) {
+        throw;
+    } catch (SQLiteError & e) {
+        /* The paths can be registered without this, unless the error has aborted the transaction. Then
+           `registerValidPaths()` repeats it. */
+        if (sqlite3_get_autocommit(state.db))
+            throw;
+        debug("not storing the hashes of derivations: %s", e.message());
+        state.storeDrvHashes = false;
+    }
+}
+
+bool LocalStore::forgetDrvHashes()
+{
+    auto state(_state->lock());
+    if (!std::exchange(state->useDrvHashes, false))
+        return false;
+    for (auto & [path, _] : std::exchange(state->loadedDrvs, {}))
+        derivation::masked::hashes.erase(path);
+    return true;
+}
+
+LocalStore::DrvHashState
+LocalStore::loadDrvHashes(const Derivation & drv, StorePathSet & unknownDrvs, NewDrvHashes & newHashes)
 {
     namespace masked = derivation::masked;
 
-    bool complete = true;
+    auto res = DrvHashState::Storable;
     auto dontRead = dontReadDerivations(*this);
 
-    for (auto & input : drv.inputs) {
-        auto built = std::get_if<SingleDerivedPath::Built>(&input.raw());
-        if (!built)
-            continue;
-        auto inputPath = std::get_if<SingleDerivedPath::Opaque>(&built->drvPath->raw());
-        if (!inputPath)
-            /* Then the masked hash of `drv` is not known, whatever the input derivation will be. */
-            continue;
-        auto & path = inputPath->path;
-        if (masked::hashes.contains(path))
-            continue;
+    StorePathSet inputDrvs;
+    for (auto & input : drv.inputs)
+        if (auto built = std::get_if<SingleDerivedPath::Built>(&input.raw())) {
+            if (auto path = std::get_if<SingleDerivedPath::Opaque>(&built->drvPath->raw()))
+                inputDrvs.insert(path->path);
+            else
+                /* Then the masked hash of `drv` is not known, whatever the input derivation will be. */
+                res = DrvHashState::Known;
+        }
+
+    queryDrvHashes(inputDrvs);
+
+    for (auto & path : inputDrvs) {
+        checkInterrupt();
+
         if (unknownDrvs.contains(path)) {
-            complete = false;
+            res = DrvHashState::Unknown;
             continue;
         }
-        checkInterrupt();
+
+        if (masked::hashes.contains(path)) {
+            auto state(_state->lock());
+            auto i = state->loadedDrvs.find(path);
+            res = std::min(res, i == state->loadedDrvs.end() ? DrvHashState::Known : i->second);
+            continue;
+        }
+
+        auto inputState = DrvHashState::Unknown;
         try {
             auto inputDrv = readInvalidDerivation(path);
             /* The path of a derivation that is the output of another one says nothing about its contents. */
-            if (nix::computeStorePath(*this, inputDrv) == path && loadDrvHashes(inputDrv, unknownDrvs)) {
-                masked::hashes.insert_or_assign(path, masked::hashInput(*this, dontRead, inputDrv));
-                continue;
+            if (nix::computeStorePath(*this, inputDrv) == path)
+                inputState = loadDrvHashes(inputDrv, unknownDrvs, newHashes);
+            if (inputState != DrvHashState::Unknown) {
+                auto hash = masked::hashInput(*this, dontRead, inputDrv);
+                if (inputState == DrvHashState::Storable) {
+                    if (auto rendered = renderMaskedHash(inputDrv, hash))
+                        newHashes.emplace_back(path, std::move(*rendered));
+                    else
+                        inputState = DrvHashState::Known;
+                }
+                masked::hashes.insert_or_assign(path, std::move(hash));
+                _state->lock()->loadedDrvs.insert_or_assign(path, inputState);
             }
         } catch (Error &) {
             /* Whoever needs this hash gets the error again. */
+            inputState = DrvHashState::Unknown;
         }
-        unknownDrvs.insert(path);
-        complete = false;
+        if (inputState == DrvHashState::Unknown)
+            unknownDrvs.insert(path);
+        res = std::min(res, inputState);
     }
 
-    return complete;
+    return res;
 }
 
 LocalStore::DrvOutputPaths LocalStore::getDrvOutputPaths(const Derivation & drv)
@@ -1256,21 +1422,37 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
        much longer than registering them. */
     std::unordered_map<StorePath, DrvOutputPaths> drvOutputPaths;
     StorePathSet unknownDrvs;
+    NewDrvHashes newHashes;
     for (auto & [path, _] : infos)
         if (path.isDerivation() && !retrySQLite<bool>([&]() { return isValidPath_(*_state->lock(), path); }))
             try {
                 auto drv = readInvalidDerivation(path);
+                auto isRight = [&]() {
+                    try {
+                        checkInvariants(drv, *this, dontReadDerivations(*this), path);
+                        return true;
+                    } catch (Error &) {
+                        return false;
+                    }
+                };
                 /* Otherwise something may have changed when it is registered. */
-                if (loadDrvHashes(drv, unknownDrvs)) {
-                    checkInvariants(drv, *this, dontReadDerivations(*this), path);
-                    drvOutputPaths.emplace(path, getDrvOutputPaths(drv));
+                if (loadDrvHashes(drv, unknownDrvs, newHashes) == DrvHashState::Unknown)
+                    continue;
+                if (!isRight()) {
+                    /* Maybe the stored hashes are damaged. Compute them from the derivations, from now on. */
+                    newHashes.clear();
+                    if (!forgetDrvHashes() || loadDrvHashes(drv, unknownDrvs, newHashes) == DrvHashState::Unknown
+                        || !isRight())
+                        continue;
                 }
+                drvOutputPaths.emplace(path, getDrvOutputPaths(drv));
             } catch (Error &) {
                 /* Only matters if the path is not valid yet, then
                    addValidPath() throws it. */
             }
 
-    return retrySQLite<void>([&]() {
+    bool storeHashes = true;
+    auto registerPaths = [&]() {
         auto state(_state->lock());
 
         SQLiteTxn txn(state->db);
@@ -1328,6 +1510,9 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
                 [](const std::vector<StorePath> &) { /* Success, continue */ }},
             topoSortResult);
 
+        if (storeHashes)
+            addDrvHashes(*state, newHashes);
+
         txn.commit();
 
         /* Cache what's in the database, not `infos`: it lacks fields
@@ -1337,7 +1522,17 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
             for (auto & [path, _] : infos)
                 cache->upsert(path, PathInfoCacheValue{.value = queryPathInfoInternal(*state, path)});
         }
-    });
+    };
+
+    try {
+        retrySQLite<void>(registerPaths);
+    } catch (SQLiteError &) {
+        if (newHashes.empty())
+            throw;
+        /* Maybe only the part of the database with the hashes is damaged. */
+        storeHashes = false;
+        retrySQLite<void>(registerPaths);
+    }
 }
 
 /* Invalidate a path.  The caller is responsible for checking that

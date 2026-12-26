@@ -17,6 +17,7 @@
 #include <list>
 #include <string>
 #include <boost/unordered/concurrent_flat_set_fwd.hpp>
+#include <boost/unordered/unordered_flat_map.hpp>
 
 namespace nix {
 
@@ -204,6 +205,28 @@ private:
      */
     AutoCloseFD globalLock;
 
+    /**
+     * What is known about the masked hash of a derivation, see
+     * `loadDrvHashes()`.
+     */
+    enum struct DrvHashState {
+        /**
+         * It depends on more than the store path of the derivation. This
+         * is the case if it or one that it depends on is the output of
+         * another derivation, since that can get other contents.
+         */
+        Unknown,
+        /**
+         * It's right for this process, but must not be stored, since it
+         * comes from the evaluator or needs an experimental feature.
+         */
+        Known,
+        /**
+         * It depends only on the store path.
+         */
+        Storable,
+    };
+
     struct State
     {
         /**
@@ -237,6 +260,18 @@ private:
         uint64_t availAfterGC = std::numeric_limits<uint64_t>::max();
 
         std::unique_ptr<PublicKeys> publicKeys;
+
+        /**
+         * What `loadDrvHashes()` has put into
+         * `derivation::masked::hashes`.
+         */
+        boost::unordered_flat_map<StorePath, DrvHashState, std::hash<StorePath>> loadedDrvs;
+
+        /**
+         * Whether to use the masked hashes in the database, and whether
+         * to add others.
+         */
+        bool useDrvHashes = false, storeDrvHashes = true;
     };
 
     /**
@@ -614,17 +649,39 @@ private:
     DrvOutputPaths readDrvOutputPaths(const StorePath & drvPath, StorePathSet & readDrvs);
 
     /**
+     * Rendered masked hashes that are to be stored.
+     */
+    using NewDrvHashes = std::vector<std::pair<StorePath, std::string>>;
+
+    /**
      * Put the masked hashes of the input derivations of `drv` into
-     * `derivation::masked::hashes`, unless they depend on more than the
-     * store path of that derivation. This is the case if it or one that
-     * it depends on is the output of another derivation, since that can
-     * get other contents.
+     * `derivation::masked::hashes`, from the database if possible,
+     * except for those with `DrvHashState::Unknown`.
      *
      * @param unknownDrvs Remembers which ones those are.
      *
-     * @return Whether there are none of those.
+     * @return The lowest state of any of them.
      */
-    bool loadDrvHashes(const Derivation & drv, StorePathSet & unknownDrvs);
+    DrvHashState loadDrvHashes(const Derivation & drv, StorePathSet & unknownDrvs, NewDrvHashes & newHashes);
+
+    /**
+     * Load those masked hashes that are in the database.
+     */
+    void queryDrvHashes(const StorePathSet & drvPaths);
+
+    /**
+     * Store masked hashes, within the transaction that registers the
+     * derivations for which they were needed.
+     */
+    void addDrvHashes(State & state, const NewDrvHashes & newHashes);
+
+    /**
+     * Forget what `loadDrvHashes()` has loaded, and don't use the
+     * stored hashes any more.
+     *
+     * @return False if they were not used before either.
+     */
+    bool forgetDrvHashes();
 
     uint64_t addValidPath(
         State & state, const ValidPathInfo & info, const DrvOutputPaths * drvOutputPaths, StorePathSet & readDrvs);
