@@ -62,6 +62,7 @@ sources = files(
   'main.cc',
   'memo.cc',
   'memory-source-accessor.cc',
+  'message-queue.cc',
   'monitorfdhup.cc',
   'nar-listing.cc',
   'nix_api_util.cc',

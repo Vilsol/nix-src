@@ -8,6 +8,7 @@
 #include <future>
 
 #include "nix/util/logging.hh"
+#include "nix/util/message-queue.hh"
 #include "nix/util/types.hh"
 #include "nix/util/ref.hh"
 #include "nix/util/configuration.hh"
@@ -282,6 +283,12 @@ struct FileTransferRequest
     PushCancelFlag::Flag cancelled;
 
     /**
+     * Where the download thread sends messages about this transfer,
+     * e.g. that it is retried.
+     */
+    std::shared_ptr<MessageQueue> messages;
+
+    /**
      * Per-request retry overrides. When set, these take precedence over the
      * global `FileTransferSettings`. Typically populated from a store's URL
      * parameters (e.g. `s3://bucket?retry-attempts=8`).
@@ -346,6 +353,7 @@ struct FileTransferRequest
         : uri(std::move(uri))
         , parentAct(getCurActivity())
         , cancelled(PushCancelFlag::getCurrent())
+        , messages(MessageQueue::getCurrent())
     {
     }
 

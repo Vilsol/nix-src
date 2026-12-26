@@ -201,6 +201,7 @@ sources = [ config_priv_h ] + files(
   'memory-source-accessor.cc',
   'memory-source-accessor/json.cc',
   'merkle-files.cc',
+  'message-queue.cc',
   'mounted-source-accessor.cc',
   'nar-accessor.cc',
   'nar-cache.cc',

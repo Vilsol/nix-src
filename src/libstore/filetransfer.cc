@@ -591,7 +591,9 @@ struct curlFileTransfer : public FileTransfer
 
         static size_t headerCallbackWrapper(void * contents, size_t size, size_t nmemb, void * userp)
         {
-            return ((TransferItem *) userp)->headerCallback(contents, size, nmemb);
+            auto item = (TransferItem *) userp;
+            PushMessageQueue pushMessageQueue(item->request.messages);
+            return item->headerCallback(contents, size, nmemb);
         }
 
         /**
@@ -1416,7 +1418,10 @@ struct curlFileTransfer : public FileTransfer
                 if (msg->msg == CURLMSG_DONE) {
                     auto i = items.find(msg->easy_handle);
                     assert(i != items.end());
-                    i->second->finish(msg->data.result);
+                    {
+                        PushMessageQueue pushMessageQueue(i->second->request.messages);
+                        i->second->finish(msg->data.result);
+                    }
                     curl_multi_remove_handle(curlm.get(), i->second->req);
                     i->second->active = false;
                     items.erase(i);
@@ -1478,6 +1483,7 @@ struct curlFileTransfer : public FileTransfer
                     item.reset();
                     continue;
                 }
+                PushMessageQueue pushMessageQueue(item->request.messages);
                 debug("starting %s of '%s'", Uncolored(item->request.noun()), item->request.displayUri());
                 item->init();
                 curl_multi_add_handle(curlm.get(), item->req);

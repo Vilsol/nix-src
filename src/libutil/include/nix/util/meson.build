@@ -67,6 +67,7 @@ headers = [ config_pub_h ] + files(
   'memo.hh',
   'memory-source-accessor.hh',
   'merkle-files.hh',
+  'message-queue.hh',
   'mounted-source-accessor.hh',
   'move-only-function.hh',
   'muxable-pipe.hh',
