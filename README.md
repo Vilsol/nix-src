@@ -16,6 +16,11 @@
 > parser, JSON and regular expressions are faster, sources are added to the store in the background, binary caches are asked at the same time,
 > and threads that wait for each other in a circle are reported instead of hanging. See the commits for details and measurements.
 >
+> **Since December 26, 2026:** parsed files are kept in `~/.cache/nix/parse-cache-v1` (at most 256 MiB, setting `parse-cache-size`, 0 turns it
+> off), a flake is evaluated while its source is still being sent to the daemon, and sandboxes with thousands of inputs are set up and deleted
+> faster. Evaluating a (smaller) NixOS configuration takes another 14% less time, 2.0 instead of 2.3 s, and small builds after a change of it
+> about 30% less.
+>
 > **Tested:** 66,000 derivations of Nixpkgs and a NixOS configuration are the same as with 3.26.0, as are values and errors of some 10,000 random
 > programs. Unit and functional tests pass. Not tested: macOS, S3 stores.
 >
