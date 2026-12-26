@@ -369,6 +369,59 @@ TEST_F(LocalStorePathInfoCacheTest, cachedInfoMatchesDatabase)
     EXPECT_EQ(store->queryPathInfo(path)->registrationTime, openStore()->queryPathInfo(path)->registrationTime);
 }
 
+TEST_F(LocalStorePathInfoCacheTest, closuresMatchDatabase)
+{
+    auto closure = [&](LocalStore & store, const StorePath & path) {
+        StorePathSet res;
+        store.computeFSClosure(path, res);
+        return res;
+    };
+    auto add = [&](LocalStore & store, const StorePath & path, const StorePathSet & references) {
+        auto info = makeInfo(path);
+        info.references = references;
+        store.registerValidPaths({{path, info}});
+    };
+
+    StorePath b{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b"}, c{"cccccccccccccccccccccccccccccccc-c"},
+        d{"dddddddddddddddddddddddddddddddd-d"};
+
+    EXPECT_EQ(closure(*store, b), StorePathSet{});
+    add(*store, path, {});
+    add(*store, b, {path, b});
+    EXPECT_EQ(closure(*store, b), (StorePathSet{path, b}));
+
+    /* A new path, and another reference of a known one. */
+    add(*store, c, {});
+    EXPECT_EQ(closure(*store, b), (StorePathSet{path, b}));
+    add(*store, path, {c});
+    EXPECT_EQ(closure(*store, b), (StorePathSet{path, b, c}));
+
+    /* The same by "another process". */
+    auto other = openStore();
+    add(*other, d, {b});
+    add(*other, c, {d});
+    EXPECT_EQ(closure(*store, b), (StorePathSet{path, b, c, d}));
+
+    StorePath e{"iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii-e"};
+    add(*store, e, {});
+    EXPECT_EQ(closure(*store, e), StorePathSet{e});
+    writeFile(store->toRealPath(e), "");
+    GCResults results;
+    other->collectGarbage({.action = GCOptions::gcDeleteDead}, results);
+    ASSERT_FALSE(openStore()->isValidPath(e));
+    EXPECT_EQ(closure(*store, e), StorePathSet{});
+
+    /* Deleted by ourselves. */
+    add(*store, e, {});
+    EXPECT_EQ(closure(*store, e), StorePathSet{e});
+    writeFile(store->toRealPath(e), "");
+    store->collectGarbage({.action = GCOptions::gcDeleteDead}, results);
+    EXPECT_EQ(closure(*store, e), StorePathSet{});
+    /* Under another ID. */
+    add(*store, e, {e});
+    EXPECT_EQ(closure(*store, e), StorePathSet{e});
+}
+
 TEST_F(LocalStorePathInfoCacheTest, signatureUpdatesAreVisible)
 {
     auto sig1 = Signature::parse(

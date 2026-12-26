@@ -30,7 +30,6 @@
 
 #include <algorithm>
 #include <boost/unordered/concurrent_flat_map.hpp>
-#include <boost/unordered/unordered_flat_set.hpp>
 #include <cstring>
 
 #include <memory>
@@ -143,6 +142,9 @@ struct LocalStore::State::Stmts
     SQLiteStmt QueryPathInfo;
     SQLiteStmt QueryValidPathId;
     SQLiteStmt QueryReferences;
+    SQLiteStmt QueryReferenceIds;
+    SQLiteStmt QueryPathById;
+    SQLiteStmt QueryDataVersion;
     SQLiteStmt QueryReferrers;
     SQLiteStmt InvalidatePath;
     SQLiteStmt AddDerivationOutput;
@@ -170,6 +172,45 @@ struct LocalStore::State::Stmts
             throw Error(
                 "experimental Nix feature 'ca-derivations' was enabled after the Nix store was opened; "
                 "enable it in nix.conf or on the command line instead");
+    }
+};
+
+/**
+ * The references of valid paths as they are in the database, for
+ * computing closures: those of the inputs of consecutive builds are
+ * nearly the same.
+ */
+struct LocalStore::State::References
+{
+    struct Path
+    {
+        const StorePath * path;
+        uint64_t id;
+        std::optional<std::vector<Path *>> references;
+        uint64_t lastVisit = 0;
+    };
+
+    /**
+     * Changes if another connection has changed the database.
+     */
+    uint64_t dataVersion = 0;
+    uint64_t visit = 0;
+    std::unordered_map<StorePath, Path> paths;
+    std::unordered_map<uint64_t, Path *> byId;
+
+    void clear()
+    {
+        byId.clear();
+        paths.clear();
+    }
+
+    Path * add(const StorePath & path, uint64_t id)
+    {
+        auto [i, _] = paths.try_emplace(path);
+        i->second.path = &i->first;
+        i->second.id = id;
+        byId.insert_or_assign(id, &i->second);
+        return &i->second;
     }
 };
 
@@ -203,6 +244,7 @@ LocalStore::LocalStore(ref<const Config> config)
 {
     auto state(_state->lock());
     state->stmts = std::make_unique<State::Stmts>();
+    state->references = std::make_unique<State::References>();
 
     /* Create missing state directories if they don't already exist. */
     createDirs(config->realStoreDir.get());
@@ -420,6 +462,9 @@ LocalStore::LocalStore(ref<const Config> config)
     state->stmts->QueryValidPathId.create(state->db, "select id from ValidPaths where path = ?;");
     state->stmts->QueryReferences.create(
         state->db, "select path from Refs join ValidPaths on reference = id where referrer = ?;");
+    state->stmts->QueryReferenceIds.create(state->db, "select reference from Refs where referrer = ?;");
+    state->stmts->QueryPathById.create(state->db, "select path from ValidPaths where id = ?;");
+    state->stmts->QueryDataVersion.create(state->db, "pragma data_version;");
     state->stmts->QueryReferrers.create(
         state->db,
         "select path from Refs join ValidPaths on referrer = id where reference = (select id from ValidPaths where path = ?);");
@@ -1162,31 +1207,67 @@ void LocalStore::computeFSClosure(
     if (flipDirection || includeOutputs || includeDerivers)
         return Store::computeFSClosure(paths, out, flipDirection, includeOutputs, includeDerivers);
 
-    boost::unordered_flat_set<StorePath, std::hash<StorePath>> seen;
-    std::vector<std::shared_ptr<const ValidPathInfo>> todo;
+    retrySQLite<void>([&]() {
+        auto state(_state->lock());
+        auto & cache = *state->references;
 
-    auto visit = [&](const StorePath & path, bool mustBeValid) {
-        if (!seen.insert(path).second)
-            return;
-        /* Without the promise that queryPathInfo() needs. */
-        auto cached = queryPathInfoFromClientCache(path);
-        auto info = cached ? *cached : maybeQueryPathInfo(path);
-        if (info)
-            todo.push_back(std::move(info));
-        else if (mustBeValid)
-            throw InvalidPath("path '%s' is not valid", printStorePath(path));
-    };
+        /* So that everything is from the same state of the database, and
+           there is no locking for every query. */
+        SQLiteTxn txn(state->db);
 
-    for (auto & path : paths)
-        visit(path, false);
+        {
+            auto use(state->stmts->QueryDataVersion.use());
+            if (!use.next())
+                throw Error("cannot query the version of the Nix database");
+            uint64_t dataVersion = use.getInt(0);
+            if (dataVersion != cache.dataVersion)
+                cache.clear();
+            cache.dataVersion = dataVersion;
+        }
 
-    while (!todo.empty()) {
-        auto info = todo.back();
-        todo.pop_back();
-        out.insert(info->path);
-        for (auto & reference : info->references)
-            visit(reference, true);
-    }
+        auto visit = ++cache.visit;
+        std::vector<State::References::Path *> closure;
+
+        auto add = [&](State::References::Path * path) {
+            if (std::exchange(path->lastVisit, visit) != visit)
+                closure.push_back(path);
+        };
+
+        for (auto & path : paths) {
+            auto known = get(cache.paths, path);
+            if (!known) {
+                auto use(state->stmts->QueryValidPathId.use().apply(printStorePath(path)));
+                if (!use.next())
+                    continue;
+                known = cache.add(path, use.getInt(0));
+            }
+            add(known);
+        }
+
+        for (size_t i = 0; i < closure.size(); ++i) {
+            auto path = closure[i];
+            if (!path->references) {
+                std::vector<State::References::Path *> references;
+                auto use(state->stmts->QueryReferenceIds.use().apply(path->id));
+                while (use.next()) {
+                    uint64_t id = use.getInt(0);
+                    if (auto known = get(cache.byId, id))
+                        references.push_back(*known);
+                    else if (auto use2(state->stmts->QueryPathById.use().apply(id)); use2.next())
+                        references.push_back(cache.add(parseStorePath(use2.getStr(0)), id));
+                }
+                path->references = std::move(references);
+            }
+            for (auto reference : *path->references)
+                add(reference);
+        }
+
+        txn.commit();
+
+        std::ranges::sort(closure, [](auto a, auto b) { return *a->path < *b->path; });
+        for (auto path : closure)
+            out.insert(out.end(), *path->path);
+    });
 }
 
 void LocalStore::queryPathInfoUncached(
@@ -1455,6 +1536,10 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
     auto registerPaths = [&]() {
         auto state(_state->lock());
 
+        /* The references of valid paths can only be extended here. */
+        if (std::ranges::any_of(infos, [&](auto & i) { return state->references->paths.contains(i.first); }))
+            state->references->clear();
+
         SQLiteTxn txn(state->db);
         StorePathSet paths;
         std::unordered_map<StorePath, uint64_t> ids;
@@ -1540,6 +1625,8 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
 void LocalStore::invalidatePath(State & state, const StorePath & path)
 {
     debug("invalidating path '%s'", printStorePath(path));
+
+    state.references->clear();
 
     state.stmts->InvalidatePath.use().apply(printStorePath(path)).exec();
 

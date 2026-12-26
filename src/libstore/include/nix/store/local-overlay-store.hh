@@ -158,6 +158,21 @@ private:
     void queryPathInfoUncached(
         const StorePath & path, Callback<std::shared_ptr<const ValidPathInfo>> callback) noexcept override;
 
+    using Store::computeFSClosure;
+
+    /**
+     * The generic one, since the upper DB doesn't have everything.
+     */
+    void computeFSClosure(
+        const StorePathSet & paths,
+        StorePathSet & out,
+        bool flipDirection,
+        bool includeOutputs,
+        bool includeDerivers) override
+    {
+        Store::computeFSClosure(paths, out, flipDirection, includeOutputs, includeDerivers);
+    }
+
     /**
      * Check lower store if upper DB does not have.
      *

@@ -237,6 +237,9 @@ private:
         struct Stmts;
         std::unique_ptr<Stmts> stmts;
 
+        struct References;
+        std::unique_ptr<References> references;
+
         /**
          * The last time we checked whether to do an auto-GC, or an
          * auto-GC finished.
@@ -324,7 +327,8 @@ public:
 
     /**
      * Faster than the generic one, which is made for stores that can
-     * answer several queries at a time.
+     * answer several queries at a time. Remembers the references as
+     * long as no other process changes the database.
      */
     void computeFSClosure(
         const StorePathSet & paths,
