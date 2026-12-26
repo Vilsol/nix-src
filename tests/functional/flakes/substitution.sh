@@ -27,5 +27,11 @@ nix copy --to "$cache" "$path1"
 clearStore
 nix build --no-link "$flake2Dir#bar" --no-eval-cache --substitute --substituters "$cache"
 
+# The same if a daemon does it: the client has already asked whether the input is in the store.
+clearStore
+startDaemon
+nix build --no-link "$flake2Dir#bar" --no-eval-cache --substitute --substituters "$cache"
+killDaemon
+
 clearStore
 expectStderr 1 nix build --no-link "$flake2Dir#bar" --no-eval-cache | grepQuiet "Git repository.*does not exist"

@@ -866,6 +866,8 @@ void RemoteBuilder::ensurePath(const StorePath & path)
     WorkerProto::write(*store, *conn, path);
     conn.processStderr();
     readInt(conn->from);
+    /* We may remember that it was not valid before. */
+    store->invalidatePathInfoCacheFor(path);
 }
 
 void RemoteBuilder::repairPath(const StorePath & path)
