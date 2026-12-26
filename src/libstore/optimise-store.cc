@@ -292,6 +292,11 @@ void LocalStore::optimisePath_(
             debug("%s has reached maximum number of links", PathFmt(linkPath));
             return;
         }
+        if (e.code() == std::errc::no_such_file_or_directory) {
+            /* A concurrent garbage collection deleted the temporary
+               link. Skip optimising this path, as above. */
+            return;
+        }
         throw SystemError(e.code(), "renaming %1% to %2%", PathFmt(tempLink), PathFmt(path));
     }
 
