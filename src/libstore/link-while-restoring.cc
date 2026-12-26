@@ -206,7 +206,8 @@ public:
             return;
         if (::renameat(AT_FDCWD, linked.tempLink.c_str(), parentFd, name.c_str()) == -1) {
             linked.complete = false;
-            if (::unlink(linked.tempLink.c_str()) == -1)
+            /* A garbage collection may have deleted it. */
+            if (::unlink(linked.tempLink.c_str()) == -1 && errno != ENOENT)
                 throw SysError("deleting %s", PathFmt(linked.tempLink));
         }
     }

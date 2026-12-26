@@ -2096,6 +2096,9 @@ StorePath LocalStore::addToStoreFromDump(
             break;
     }
 
+    /* Destroyed after `tempDir` has been deleted. */
+    LinkedFiles linked{.linksDir = linksDir, .tempLink = makeTempPath(config->realStoreDir.get(), ".tmp-link")};
+
     std::unique_ptr<AutoDelete> delTempDir;
     std::filesystem::path tempPath;
     std::filesystem::path tempDir;
@@ -2107,8 +2110,12 @@ StorePath LocalStore::addToStoreFromDump(
        wrong sort, and we need to rehash.
        References are also in store path, if scanning we will need to move */
     bool inMemoryAndDontNeedRestore = inMemory && methodsMatch && !filterReferences;
-    auto canonicalisingRestoreHooks =
-        makeCanonicalisingRestoreHooks(NIX_WHEN_SUPPORT_ACLS2(config->getLocalSettings().ignoredAcls));
+    auto restoreHooks = makeCanonicalisingRestoreHooks(NIX_WHEN_SUPPORT_ACLS2(localSettings.ignoredAcls));
+
+    /* The hashes must not depend on what is in `linksDir`, so this isn't possible if files have to be read again. */
+    bool needNarHash = dumpMethod != FileSerialisationMethod::NixArchive || hashAlgo != HashAlgorithm::SHA256;
+    if (localSettings.autoOptimiseStore && !repair && methodsMatch && !needNarHash)
+        restoreHooks = linkWhileRestoring(std::move(restoreHooks), linked);
 
     if (!inMemoryAndDontNeedRestore) {
         /* Drain what we pulled so far, and then keep on pulling */
@@ -2119,7 +2126,7 @@ StorePath LocalStore::addToStoreFromDump(
         delTempDir = std::make_unique<AutoDelete>(tempDir);
         tempPath = tempDir / "x";
 
-        restorePath(tempPath, bothSource, dumpMethod, localSettings.fsyncStorePaths, canonicalisingRestoreHooks.get());
+        restorePath(tempPath, bothSource, dumpMethod, localSettings.fsyncStorePaths, restoreHooks.get());
 
         std::string().swap(dump);
     }
@@ -2178,7 +2185,7 @@ StorePath LocalStore::addToStoreFromDump(
                         dumpSource,
                         (FileSerialisationMethod) fim,
                         localSettings.fsyncStorePaths,
-                        canonicalisingRestoreHooks.get());
+                        restoreHooks.get());
                     break;
                 case FileIngestionMethod::Git:
                     // doesn't correspond to serialization method, so
@@ -2187,19 +2194,22 @@ StorePath LocalStore::addToStoreFromDump(
                 }
             } else {
                 /* Move the temporary path we restored above. */
-                moveTempPathIntoStore(tempPath, realPath, canonicalisingRestoreHooks.get());
+                if (!moveTempPathIntoStore(tempPath, realPath, restoreHooks.get()))
+                    linked.complete = false;
             }
+            linked.added.clear();
 
             /* For computing the nar hash. In recursive SHA-256 mode, this
                is the same as the store hash, so no need to do it again. */
             HashResult narHash = {dumpHash, size};
-            if (dumpMethod != FileSerialisationMethod::NixArchive || hashAlgo != HashAlgorithm::SHA256) {
+            if (needNarHash) {
                 HashSink narSink{HashAlgorithm::SHA256};
                 dumpPath(realPath, narSink);
                 narHash = narSink.finish();
             }
 
-            optimisePath(realPath, repair);
+            if (!linked.complete)
+                optimisePath(realPath, repair);
 
             if (localSettings.fsyncStorePaths) {
                 recursiveSync(realPath);
