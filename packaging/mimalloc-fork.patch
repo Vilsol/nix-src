@@ -1,0 +1,60 @@
+--- a/include/mimalloc/atomic.h
++++ b/include/mimalloc/atomic.h
+@@ -453,10 +453,19 @@
+ 
+ #define MI_LOCK_INITIALIZER { PTHREAD_MUTEX_INITIALIZER }
+ 
++// Held (shared) by every thread that holds a lock, so `fork` can wait until there is none. Otherwise a lock that
++// another thread holds at that moment would never be released in the child. A thread that already has it can take it
++// again while `fork` waits, as readers are preferred by default.
++extern pthread_rwlock_t _mi_fork_lock;
++
+ static inline bool mi_lock_try_acquire(mi_lock_t* lock) {
+-  return (pthread_mutex_trylock(&lock->mutex) == 0);
++  pthread_rwlock_rdlock(&_mi_fork_lock);
++  if (pthread_mutex_trylock(&lock->mutex) == 0) return true;
++  pthread_rwlock_unlock(&_mi_fork_lock);
++  return false;
+ }
+ static inline void mi_lock_acquire(mi_lock_t* lock) {
++  pthread_rwlock_rdlock(&_mi_fork_lock);
+   const int err = pthread_mutex_lock(&lock->mutex);
+   if (err != 0) {
+     _mi_error_message(err, "internal error: lock cannot be acquired (err %i)\n", err);
+@@ -464,6 +473,7 @@
+ }
+ static inline void mi_lock_release(mi_lock_t* lock) {
+   pthread_mutex_unlock(&lock->mutex);
++  pthread_rwlock_unlock(&_mi_fork_lock);
+ }
+ static inline void mi_lock_init(mi_lock_t* lock) {
+   if(lock==NULL) return;
+--- a/src/init.c
++++ b/src/init.c
+@@ -501,11 +501,26 @@
+   return _mi_is_redirected();
+ }
+ 
++#if defined(MI_USE_PTHREADS)
++pthread_rwlock_t _mi_fork_lock = PTHREAD_RWLOCK_INITIALIZER;
++
++static void mi_fork_prepare(void) { pthread_rwlock_wrlock(&_mi_fork_lock); }
++static void mi_fork_parent(void)  { pthread_rwlock_unlock(&_mi_fork_lock); }
++static void mi_fork_child(void) {
++  // other threads may have been waiting for it, but they don't exist here
++  const pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
++  memcpy(&_mi_fork_lock, &lock, sizeof(lock));
++}
++#endif
++
+ // Called once by the process loader from `src/prim/prim.c` before `main` is called.
+ void _mi_auto_process_init(void) {
+   os_preloading = false;
+ 
+   mi_process_init();
++  #if defined(MI_USE_PTHREADS)
++  pthread_atfork(&mi_fork_prepare, &mi_fork_parent, &mi_fork_child);
++  #endif
+   mi_process_setup_auto_thread_done();
+ 
+   _mi_options_post_init();  // now we can print to stderr

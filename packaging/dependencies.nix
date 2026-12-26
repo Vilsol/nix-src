@@ -32,6 +32,9 @@ scope: {
         }
     ).overrideAttrs
       (attrs: {
+        # Builders are started by a forked child, which must not find a
+        # lock that another thread held at that moment. It would hang.
+        patches = (attrs.patches or [ ]) ++ [ ./mimalloc-fork.patch ];
         cmakeFlags = (attrs.cmakeFlags or [ ]) ++ [
           # Don't `madvise(MADV_HUGEPAGE)` the 1 GiB arenas that
           # mimalloc reserves. With the common kernel setting
