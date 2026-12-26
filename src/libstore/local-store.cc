@@ -1,4 +1,5 @@
 #include "nix/store/local-store.hh"
+#include "link-while-restoring.hh"
 #include "nix/store/build.hh"
 #include "nix/store/globals.hh"
 #include "nix/store/path-references.hh"
@@ -1313,14 +1314,17 @@ static bool existsAndIsOwnedBySelf(const std::filesystem::path & path)
  * final location. `tempPath` must have been restored using `hooks`
  * (see `makeCanonicalisingRestoreHooks()`), which are also applied by the
  * copying fallback below, so the result has canonical metadata either way.
+ *
+ * @return Whether the path was moved rather than copied.
  */
-static void moveTempPathIntoStore(
+static bool moveTempPathIntoStore(
     const std::filesystem::path & tempPath, const std::filesystem::path & realPath, RestoreSinkHooks * hooks)
 {
     try {
         /* movePath and not renameFile because at this point the top-level directory is
            read-only. */
         movePath(tempPath, realPath);
+        return true;
     } catch (const SystemError & e) {
         if (!e.is(std::errc::cross_device_link))
             throw;
@@ -1334,6 +1338,7 @@ static void moveTempPathIntoStore(
         AutoDelete delRealPath(realPath);
         copyRecursive(*makeFSSourceAccessor(tempPath), CanonPath::root, copySink, CanonPath::root);
         delRealPath.cancel();
+        return false;
     }
 }
 
@@ -1347,6 +1352,8 @@ void LocalStore::doAddToStore(const ValidPathInfo & info, Source & source, Repai
        the narHash/narSize/ca match after restoration and only then move the path into
        the expected location. */
     auto [tempDir, tempDirFd] = createTempDirInStore();
+    /* Destroyed after `tempDir` has been deleted. */
+    LinkedFiles linked{.linksDir = linksDir, .tempLink = tempDir / "link"};
     AutoDelete delTempDir(tempDir);
     std::filesystem::path tempPath = tempDir / "x";
 
@@ -1360,9 +1367,13 @@ void LocalStore::doAddToStore(const ValidPathInfo & info, Source & source, Repai
 
     TeeSource wrapperSource{source, hashSink};
 
-    auto canonicalisingRestoreHooks = makeCanonicalisingRestoreHooks(NIX_WHEN_SUPPORT_ACLS2(localSettings.ignoredAcls));
+    auto restoreHooks = makeCanonicalisingRestoreHooks(NIX_WHEN_SUPPORT_ACLS2(localSettings.ignoredAcls));
 
-    restorePath(tempPath, wrapperSource, localSettings.fsyncStorePaths, canonicalisingRestoreHooks.get());
+    /* When repairing, `optimisePath()` checks the contents of the links too. */
+    if (localSettings.autoOptimiseStore && !repair)
+        restoreHooks = linkWhileRestoring(std::move(restoreHooks), linked);
+
+    restorePath(tempPath, wrapperSource, localSettings.fsyncStorePaths, restoreHooks.get());
 
     auto hashResult = hashSink.finish();
 
@@ -1407,6 +1418,13 @@ void LocalStore::doAddToStore(const ValidPathInfo & info, Source & source, Repai
             };
         });
         if (specified.hash != actualHash.hash) {
+            /* What we have received was right, so maybe a file that we have linked to is damaged. */
+            if (auto n = linked.removeDamaged())
+                throw Error(
+                    "cannot import path '%s', since the store has damaged copies of its files (%d)"
+                    "\nThey won't be used any more, so try again. Run `nix-store --verify --check-contents --repair` to repair the paths that contain them.",
+                    printStorePath(info.path),
+                    n);
             throw HashMismatchError(
                 "ca hash mismatch importing path '%s';\n  specified: %s\n  got:       %s",
                 printStorePath(info.path),
@@ -1425,13 +1443,15 @@ void LocalStore::doAddToStore(const ValidPathInfo & info, Source & source, Repai
     deletePath(realPath);
 
     /* Move the temporary path we restored above. */
-    moveTempPathIntoStore(tempPath, realPath, canonicalisingRestoreHooks.get());
+    bool moved = moveTempPathIntoStore(tempPath, realPath, restoreHooks.get());
+    linked.added.clear();
 
     /* Clean up the staging directory. */
     delTempDir.deletePath();
     tempDirFd.close();
 
-    optimisePath(realPath, repair); // FIXME: combine with hashPath()
+    if (!moved || !linked.complete)
+        optimisePath(realPath, repair);
 
     if (localSettings.fsyncStorePaths) {
         recursiveSync(realPath);

@@ -181,6 +181,50 @@ public:
      * @param name Relative path of the symlink beneath the parent directory.
      */
     virtual void symlinkCreated(Descriptor parentFd, const OsFilename & name) = 0;
+
+    /**
+     * Regular files up to this size are offered to `createRegularFile()`.
+     */
+    virtual size_t maxOfferedSize() const
+    {
+        return 0;
+    }
+
+    /**
+     * Create a regular file other than by writing it, e.g. as a hard link to an existing one. `regularFileCreated()` is
+     * not called then.
+     *
+     * @return Whether the file has been created. If not, `RestoreSink` writes it.
+     */
+    virtual bool
+    createRegularFile(Descriptor parentFd, const OsFilename & name, std::string_view contents, bool executable)
+    {
+        return false;
+    }
+
+    /**
+     * Like `createRegularFile()`, for symlinks.
+     */
+    virtual bool createSymlink(Descriptor parentFd, const OsFilename & name, const std::string & target)
+    {
+        return false;
+    }
+
+    /**
+     * Called before a file larger than `maxOfferedSize()` is written.
+     *
+     * @return A sink that gets the contents too, or null.
+     */
+    virtual Sink * largeFileSink(uint64_t size, bool executable)
+    {
+        return nullptr;
+    }
+
+    /**
+     * Called after a regular file or a symlink has been written, and after the hooks above. Only by sinks for which
+     * `maxOfferedSize()` isn't 0.
+     */
+    virtual void written(Descriptor parentFd, const OsFilename & name) {}
 };
 
 /**

@@ -321,6 +321,7 @@ sources = files(
   'indirect-root-store.cc',
   'keys.cc',
   'legacy-ssh-store.cc',
+  'link-while-restoring.cc',
   'local-binary-cache-store.cc',
   'local-fs-store.cc',
   'local-gc.cc',

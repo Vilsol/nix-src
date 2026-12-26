@@ -59,3 +59,58 @@ nix-store --gc
 if [ -n "$(ls "$NIX_STORE_DIR"/.links)" ]; then
     fail ".links directory not empty after GC"
 fi
+
+# While a path is being substituted, files that are known already are linked instead of written.
+# shellcheck disable=SC2016
+builder='mkdir $out; echo hello > $out/foo; echo hello > $out/exe; chmod +x $out/exe; ln -s foo $out/link; for i in $(seq 200000); do echo $i-0123456789; done > $out/large'
+substituted=()
+for name in sub1 sub2; do
+    # shellcheck disable=SC2016
+    substituted+=("$(echo 'with import '"${config_nix}"'; { name, builder }: mkDerivation { inherit name; builder = builtins.toFile "builder" builder; }' | nix-build - --no-out-link --argstr name "$name" --argstr builder "$builder")")
+done
+narHashes=$(nix path-info --json "${substituted[@]}" | jq -c '[.. | .narHash? // empty] | sort')
+rm -rf "$cacheDir"
+nix copy --to "file://$cacheDir" "${substituted[@]}"
+clearStore
+
+substitute() {
+    nix-store --realise "$@" --auto-optimise-store --option substituters "file://$cacheDir" --no-require-sigs
+}
+
+checkLinked() {
+    nix store verify --no-trust "${substituted[@]}"
+    [[ $(nix path-info --json "${substituted[@]}" | jq -c '[.. | .narHash? // empty] | sort') = "$narHashes" ]]
+    for file in foo exe link large; do
+        [[ $(stat --format=%i:%h "${substituted[0]}/$file") = "$(stat --format=%i:3 "${substituted[1]}/$file")" ]] || fail "$file is not linked"
+    done
+    [[ $(stat --format=%a "${substituted[0]}/foo") = 444 ]]
+    [[ $(stat --format=%a "${substituted[0]}/exe") = 555 ]]
+    [[ -z $(find "$NIX_STORE_DIR" -maxdepth 1 -name 'tmp-*') ]]
+}
+
+substitute "${substituted[0]}"
+substitute "${substituted[1]}"
+checkLinked
+
+# A damaged entry of `.links` is not used.
+nix-store --delete "${substituted[1]}"
+link=$(find "$NIX_STORE_DIR/.links" -inum "$(stat --format=%i "${substituted[0]}/foo")")
+rm -f "$link"
+echo "something else" > "$link"
+chmod 444 "$link"
+substitute "${substituted[1]}"
+[[ $(cat "${substituted[1]}/foo") = hello ]]
+nix-store --delete "${substituted[0]}"
+substitute "${substituted[0]}"
+checkLinked
+
+# Nothing stays behind if the archive is damaged.
+nix-store --delete "${substituted[@]}"
+nix-store --gc
+[[ -z $(ls "$NIX_STORE_DIR/.links") ]]
+narInfo=$cacheDir/$(basename "${substituted[0]}" | cut -c1-32).narinfo
+sed -i "s|^NarHash: .*|NarHash: $(nix hash file --type sha256 --base32 "$narInfo" | sed 's/^/sha256:/')|" "$narInfo"
+clearCacheCache
+expectStderr 1 substitute "${substituted[0]}" | grepQuiet "hash mismatch"
+[[ -z $(ls "$NIX_STORE_DIR/.links") ]]
+[[ ! -e ${substituted[0]} ]]

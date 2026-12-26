@@ -298,26 +298,108 @@ struct RestoreRegularFile : CreateRegularFileSink, FdSink
 
 void RestoreRegularFile::anchor() {}
 
+/**
+ * Keeps the contents of a small file in memory, so that `RestoreSinkHooks::createRegularFile()` can be tried before
+ * anything is written.
+ */
+struct OfferedRegularFile : CreateRegularFileSink
+{
+    RestoreSinkHooks & hooks;
+    fun<AutoCloseFD()> open;
+    bool startFsync;
+
+    bool executable = false;
+    std::string contents;
+    std::optional<RestoreRegularFile> file;
+    Sink * alsoTo = nullptr;
+
+    OfferedRegularFile(RestoreSinkHooks & hooks, fun<AutoCloseFD()> open, bool startFsync)
+        : hooks(hooks)
+        , open(std::move(open))
+        , startFsync(startFsync)
+    {
+    }
+
+    void anchor() override;
+
+    void write()
+    {
+        file.emplace(startFsync, open());
+        if (executable)
+            file->isExecutable();
+        file->preallocateContents(contents.size());
+        (*file)(contents);
+    }
+
+    void isExecutable() override
+    {
+        executable = true;
+        if (file)
+            file->isExecutable();
+    }
+
+    void preallocateContents(uint64_t size) override
+    {
+        if (size > hooks.maxOfferedSize()) {
+            alsoTo = hooks.largeFileSink(size, executable);
+            write();
+            file->preallocateContents(size);
+        } else
+            contents.reserve(size);
+    }
+
+    void operator()(std::string_view data) override
+    {
+        if (alsoTo)
+            (*alsoTo)(data);
+        if (!file && contents.size() + data.size() > hooks.maxOfferedSize())
+            write();
+        if (file)
+            (*file)(data);
+        else
+            contents.append(data);
+    }
+};
+
+void OfferedRegularFile::anchor() {}
+
 void RestoreSink::createRegularFile(const CanonPath & path, fun<void(CreateRegularFileSink &)> func)
 {
     auto [_parentFd, fd, name] = getParentFdAndName(dirFd.get(), dstPath, path);
-    auto fileFd = valueOr(
-        openFileEnsureBeneathNoSymlinks(
-            fd,
-            OsCanonPath{name},
+    auto open = [&, fd = fd, &name = name]() {
+        return valueOr(
+            openFileEnsureBeneathNoSymlinks(
+                fd,
+                OsCanonPath{name},
 #ifdef _WIN32
-            FILE_WRITE_DATA | SYNCHRONIZE,
-            0,
-            FILE_CREATE
+                FILE_WRITE_DATA | SYNCHRONIZE,
+                0,
+                FILE_CREATE
 #else
-            /* O_EXCL together with O_CREAT ensures symbolic links in the last
-               component are not followed. */
-            O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC,
-            0666
+                /* O_EXCL together with O_CREAT ensures symbolic links in the last
+                   component are not followed. */
+                O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC,
+                0666
 #endif
-            ),
-        NIX_THROW_NATIVE_SYS_ERROR_HANDLER("creating file %s", PathFmt(append(dstPath, path))));
-    auto crf = RestoreRegularFile(startFsync, std::move(fileFd));
+                ),
+            NIX_THROW_NATIVE_SYS_ERROR_HANDLER("creating file %s", PathFmt(append(dstPath, path))));
+    };
+
+    if (hooks && hooks->maxOfferedSize()) {
+        OfferedRegularFile crf(*hooks, open, startFsync);
+        func(crf);
+        if (!crf.file) {
+            if (hooks->createRegularFile(fd, name, crf.contents, crf.executable))
+                return;
+            crf.write();
+        }
+        crf.file->flush();
+        hooks->regularFileCreated(crf.file->fd.get(), crf.executable);
+        hooks->written(fd, name);
+        return;
+    }
+
+    auto crf = RestoreRegularFile(startFsync, open());
     func(crf);
     crf.flush();
     if (hooks)
@@ -360,6 +442,8 @@ void RestoreRegularFile::preallocateContents(uint64_t len)
 void RestoreSink::createSymlink(const CanonPath & path, const std::string & target)
 {
     auto [_parentFd, fd, name] = getParentFdAndName(dirFd.get(), dstPath, path);
+    if (hooks && hooks->createSymlink(fd, name, target))
+        return;
     createUnknownSymlinkAt(
         fd,
         OsCanonPath{name},
@@ -370,8 +454,11 @@ void RestoreSink::createSymlink(const CanonPath & path, const std::string & targ
         target
 #endif
     );
-    if (hooks)
+    if (hooks) {
         hooks->symlinkCreated(fd, name);
+        if (hooks->maxOfferedSize())
+            hooks->written(fd, name);
+    }
 }
 
 void RegularFileSink::createRegularFile(const CanonPath & path, fun<void(CreateRegularFileSink &)> func)
