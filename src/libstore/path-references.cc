@@ -45,13 +45,37 @@ StorePathSet PathRefScanSink::getResultPaths()
     return found;
 }
 
+namespace {
+
+/**
+ * Most parts of a NAR are tiny, and each part has to be searched twice.
+ */
+struct BufferingSink final : BufferedSink
+{
+    Sink & next;
+
+    explicit BufferingSink(Sink & next)
+        : next(next)
+    {
+    }
+
+    void writeUnbuffered(std::string_view data) override
+    {
+        next(data);
+    }
+};
+
+} // namespace
+
 StorePathSet scanForReferences(Sink & toTee, const std::filesystem::path & path, const StorePathSet & refs)
 {
     PathRefScanSink refsSink = PathRefScanSink::fromPaths(refs);
-    TeeSink sink{refsSink, toTee};
+    BufferingSink bufferedRefsSink{refsSink};
+    TeeSink sink{bufferedRefsSink, toTee};
 
     /* Look for the hashes in the NAR dump of the path. */
     dumpPath(path, sink);
+    bufferedRefsSink.flush();
 
     return refsSink.getResultPaths();
 }
