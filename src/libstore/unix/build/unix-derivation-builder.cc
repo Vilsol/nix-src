@@ -28,7 +28,9 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #ifdef __linux__
+#  include <poll.h>
 #  include <sys/prctl.h>
+#  include <sys/syscall.h>
 #  include "nix/util/linux-namespaces.hh"
 #endif
 
@@ -144,6 +146,15 @@ bool UnixDerivationBuilderImpl::killChild()
 
 BuilderExit UnixDerivationBuilderImpl::unprepareBuild()
 {
+#ifdef __linux__
+    /* Some programs (e.g. those of coreutils) close their output just
+       before they exit. Don't kill the builder in between. */
+    if (AutoCloseFD pidFd = ::syscall(SYS_pidfd_open, static_cast<pid_t>(pid), 0)) {
+        struct pollfd pollStatus = {.fd = pidFd.get(), .events = POLLIN, .revents = 0};
+        ::poll(&pollStatus, 1, 100);
+    }
+#endif
+
     /* Since we got an EOF on the logger pipe, the builder is presumed
        to have terminated.  In fact, the builder could also have
        simply have closed its end of the pipe, so just to be sure,
