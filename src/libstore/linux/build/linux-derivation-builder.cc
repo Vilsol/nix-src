@@ -825,17 +825,19 @@ void ChrootLinuxDerivationBuilder::startChild()
             "nogroup:x:65534:\n",
             sandboxGid()));
 
-    /* Save the mount- and user namespace of the child. We have to do this
-     * *before* the child does a chroot. */
-    auto sandboxPath = thisProcPath / "ns";
-    sandboxMountNamespace = open((sandboxPath / "mnt").c_str(), O_RDONLY | O_CLOEXEC);
-    if (sandboxMountNamespace.get() == -1)
-        throw SysError("getting sandbox mount namespace");
+    if (daemonSocket) {
+        /* Save the mount- and user namespace of the child. We have to do this
+         * *before* the child does a chroot. */
+        auto sandboxPath = thisProcPath / "ns";
+        sandboxMountNamespace = open((sandboxPath / "mnt").c_str(), O_RDONLY | O_CLOEXEC);
+        if (sandboxMountNamespace.get() == -1)
+            throw SysError("getting sandbox mount namespace");
 
-    if (usingUserNamespace) {
-        sandboxUserNamespace = open((sandboxPath / "user").c_str(), O_RDONLY | O_CLOEXEC);
-        if (sandboxUserNamespace.get() == -1)
-            throw SysError("getting sandbox user namespace");
+        if (usingUserNamespace) {
+            sandboxUserNamespace = open((sandboxPath / "user").c_str(), O_RDONLY | O_CLOEXEC);
+            if (sandboxUserNamespace.get() == -1)
+                throw SysError("getting sandbox user namespace");
+        }
     }
 
     /* Signal the builder that we've updated its user namespace. */
@@ -895,7 +897,8 @@ void ChrootLinuxDerivationBuilder::enterChroot()
        we can mark it as a "shared" subtree, allowing bind
        mounts made in *this* mount namespace to be propagated
        into the child namespace created by the
-       unshare(CLONE_NEWNS) call below.
+       unshare(CLONE_NEWNS) call below. Both are only needed
+       if there is a daemon that can call addDependency().
 
        Marking chrootRootDir as MS_SHARED causes pivot_root()
        to fail with EINVAL. Don't know why. */
@@ -904,7 +907,7 @@ void ChrootLinuxDerivationBuilder::enterChroot()
     if (mount(chrootStoreDir.c_str(), chrootStoreDir.c_str(), 0, MS_BIND, 0) == -1)
         throw SysError("unable to bind mount the Nix store at %1%", PathFmt(chrootStoreDir));
 
-    if (mount(0, chrootStoreDir.c_str(), 0, MS_SHARED, 0) == -1)
+    if (daemonSocket && mount(0, chrootStoreDir.c_str(), 0, MS_SHARED, 0) == -1)
         throw SysError("unable to make %s shared", PathFmt(chrootStoreDir));
 
     /* Set up a nearly empty /dev, unless the user asked to
@@ -1070,8 +1073,11 @@ void ChrootLinuxDerivationBuilder::enterChroot()
        pre-pivot_root namespace in
        sandboxMountNamespace. Since we made /nix/store a
        shared subtree above, this allows addDependency() to
-       make paths appear in the sandbox. */
-    if (unshare(CLONE_NEWNS) == -1)
+       make paths appear in the sandbox.
+
+       It copies all mounts, which takes a while with thousands
+       of inputs. */
+    if (daemonSocket && unshare(CLONE_NEWNS) == -1)
         throw SysError("unsharing mount namespace");
 
     /* Unshare the cgroup namespace. This means
