@@ -53,7 +53,12 @@ void ThreadPool::enqueue(work_t t)
        count it as a worker. Before that, items must not wait for it. */
     auto busyThreads = state->workers.size() + (state->draining ? 1 : 0);
     if (state->pending.size() > busyThreads && state->workers.size() + 1 < maxThreads)
-        state->workers.emplace_back(&ThreadPool::doWork, this, false);
+        try {
+            state->workers.emplace_back(&ThreadPool::doWork, this, false);
+        } catch (std::system_error & e) {
+            /* There may be a limit. Then the other threads do it, or process(). */
+            debug("cannot start a thread: %s", e.what());
+        }
     work.notify_one();
 }
 
