@@ -7,6 +7,7 @@
 #include "nix/store/store-api.hh"
 #include "nix/store/indirect-root-store.hh"
 #include "nix/store/active-builds.hh"
+#include "nix/store/build/mount-points.hh"
 #include "nix/util/sync.hh"
 #include "nix/util/os-filename.hh"
 
@@ -479,10 +480,15 @@ public:
     void deleteInBackground(std::filesystem::path path);
 
     /**
-     * Wait for that. Necessary before `exec()`, where the
-     * destructor doesn't run.
+     * Wait for that. Also delete the kept mount points. Necessary before
+     * `exec()`, where the destructor doesn't run.
      */
     void finishDeletions();
+
+    /**
+     * Of finished builds. The most recently used are first.
+     */
+    Sync<std::list<MountPoints>> keptMountPoints;
 
     bool verifyStore(bool checkContents, RepairFlag repair) override;
 

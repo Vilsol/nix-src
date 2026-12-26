@@ -30,6 +30,21 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
      */
     std::optional<std::filesystem::path> cgroup;
 
+    /**
+     * Inputs for which there already is a directory to mount them on.
+     */
+    StringSet mountPoints;
+
+    /**
+     * Use the mount points of a previous build.
+     */
+    void reuseMountPoints();
+
+    /**
+     * Whether a later build may use our mount points.
+     */
+    bool canKeepMountPoints();
+
     ChrootLinuxDerivationBuilder(
         std::shared_ptr<BuildingStore> store,
         std::shared_ptr<DerivationBuilderCallbacks> miscMethods,
@@ -57,6 +72,8 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
     void setUser() override;
 
     BuilderExit unprepareBuild() override;
+
+    void cleanupBuild(bool force) override;
 
     void killSandbox(bool getStats) override;
 

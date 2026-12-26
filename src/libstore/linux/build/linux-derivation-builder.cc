@@ -416,17 +416,21 @@ static void doBind(
  * Bind-mount a directory or regular file onto a new name in an open
  * directory, with far fewer system calls than doBind().
  *
+ * @param exists There already is a directory with this name, and the source is one too.
+ *
  * @return false if doBind() has to do it.
  */
-static bool tryBindIn(const std::filesystem::path & source, Descriptor parentFd, const char * name)
+static bool tryBindIn(const std::filesystem::path & source, Descriptor parentFd, const char * name, bool exists)
 {
     AutoCloseFD treeFd =
         ::open_tree(AT_FDCWD, source.c_str(), OPEN_TREE_CLONE | AT_RECURSIVE | OPEN_TREE_CLOEXEC | AT_SYMLINK_NOFOLLOW);
     if (!treeFd)
         return false;
 
-    auto st = nix::fstat(treeFd.get());
-    if (S_ISDIR(st.st_mode)) {
+    auto st = exists ? PosixStat{} : nix::fstat(treeFd.get());
+    if (exists)
+        ;
+    else if (S_ISDIR(st.st_mode)) {
         if (::mkdirat(parentFd, name, 0777) == -1)
             return false;
     } else if (S_ISREG(st.st_mode)) {
@@ -545,6 +549,8 @@ void ChrootLinuxDerivationBuilder::prepareSandbox()
 {
     ChrootDerivationBuilder::prepareSandbox();
 
+    reuseMountPoints();
+
     if (cgroup) {
         if (mkdir(cgroup->c_str(), 0755) != 0)
             throw SysError("creating cgroup %s", PathFmt(*cgroup));
@@ -553,6 +559,96 @@ void ChrootLinuxDerivationBuilder::prepareSandbox()
         chownToBuilder(*cgroup / "cgroup.threads");
         // chownToBuilder(*cgroup / "cgroup.subtree_control");
     }
+}
+
+bool ChrootLinuxDerivationBuilder::canKeepMountPoints()
+{
+    /* The builder must not have been able to change the directory (it
+       belongs to root and is sticky), nor to give a file descriptor for
+       it to somebody else, who could then look into another sandbox. So
+       it must not have anything in common with the outside but the store. */
+    return buildUser && buildUser->getUIDCount() == 1 && derivationType.isSandboxed() && buildMode == bmNormal
+           && std::ranges::all_of(pathsInChroot, [&](auto & i) {
+                  return i.first == tmpDirInSandbox()
+                         || isInDir(i.second.source.lexically_normal(), store->getRealStoreDir());
+              });
+}
+
+void ChrootLinuxDerivationBuilder::reuseMountPoints()
+{
+    if (!canKeepMountPoints())
+        return;
+
+    auto spare = store->takeMountPoints(inputPaths);
+    if (!spare)
+        return;
+
+    auto chrootStoreDir = chrootRootDir / std::filesystem::path(store->storeDir).relative_path();
+
+    try {
+        /* Replaces the empty directory. */
+        std::filesystem::rename(spare->storeDir(), chrootStoreDir);
+        /* With `auto-allocate-uids`, not all builds have the same group. */
+        chown(chrootStoreDir, 0, buildUser->getGID());
+        std::filesystem::remove(spare->dir);
+
+        AutoCloseDir dir(opendir(chrootStoreDir.c_str()));
+        if (!dir)
+            throw SysError("opening directory %s", PathFmt(chrootStoreDir));
+        while (errno = 0, true) {
+            auto entry = readdir(dir.get());
+            if (!entry) {
+                if (errno)
+                    throw SysError("reading directory %s", PathFmt(chrootStoreDir));
+                break;
+            }
+            std::string_view name = entry->d_name;
+            if (name == "." || name == "..")
+                continue;
+            auto path = store->maybeParseStorePath(store->storeDir + "/" + std::string(name));
+            bool isMountPoint = entry->d_type == DT_DIR && path && spare->names.contains(*path);
+            if (isMountPoint && pathsInChroot.contains(store->storeDir + "/" + std::string(name)))
+                mountPoints.emplace(name);
+            else if (!isMountPoint || unlinkat(dirfd(dir.get()), entry->d_name, AT_REMOVEDIR) == -1)
+                deletePath(chrootStoreDir / name);
+        }
+    } catch (std::exception & e) {
+        debug("cannot use the mount points in %s: %s", PathFmt(spare->dir), e.what());
+        mountPoints.clear();
+        deletePath(spare->dir);
+        deletePath(chrootStoreDir);
+        createDir(chrootStoreDir);
+        chmod(chrootStoreDir, 01775);
+        chown(chrootStoreDir, 0, buildUser->getGID());
+    }
+}
+
+void ChrootLinuxDerivationBuilder::cleanupBuild(bool force)
+{
+    /* Making them again is fast enough if there are only a few. */
+    if (force && autoDelChroot && inputPaths.size() >= 200 && canKeepMountPoints()) {
+        static std::atomic<uint64_t> counter{0};
+        auto dir = autoDelChroot->path();
+        dir += fmt(".store-%d-%d", getpid(), counter++);
+        /* The garbage collector leaves this alone since we have a
+           temporary root for the derivation, whose hash is in the
+           name. It would not recognise a name that is too long. */
+        if (store->maybeParseStorePath(store->storeDir + "/" + dir.filename().string())
+            /* It may exist, if a process with the same ID was killed. */
+            && mkdir(dir.c_str(), 0700) == 0) {
+            MountPoints mountPoints{.dir = std::move(dir), .names = inputPaths};
+            AutoDelete delDir(mountPoints.dir);
+            std::error_code ec;
+            std::filesystem::rename(
+                chrootRootDir / std::filesystem::path(store->storeDir).relative_path(), mountPoints.storeDir(), ec);
+            if (!ec) {
+                delDir.cancel();
+                store->keepMountPoints(std::move(mountPoints));
+            }
+        }
+    }
+
+    ChrootDerivationBuilder::cleanupBuild(force);
 }
 
 void ChrootLinuxDerivationBuilder::startChild()
@@ -896,7 +992,9 @@ void ChrootLinuxDerivationBuilder::enterChroot()
                         OsCanonPath{CanonPath(store->storeDir)},
                         O_RDONLY | O_DIRECTORY | O_CLOEXEC),
                     NIX_THROW_NATIVE_SYS_ERROR_HANDLER("opening directory %s", PathFmt(chrootStoreDir)));
-            if (name.find('/') == name.npos && tryBindIn(i.second.source, chrootStoreDirFd.get(), name.data()))
+            if (name.find('/') == name.npos
+                && tryBindIn(
+                    i.second.source, chrootStoreDirFd.get(), name.data(), mountPoints.contains(std::string(name))))
                 continue;
         }
 #if HAVE_EMBEDDED_SANDBOX_SHELL

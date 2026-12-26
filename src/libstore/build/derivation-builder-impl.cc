@@ -844,6 +844,36 @@ struct LocalBuildingStore : BuildingStore
     {
         localStore.deleteInBackground(std::move(path));
     }
+
+    void keepMountPoints(MountPoints mountPoints) override
+    {
+        auto kept(localStore.keptMountPoints.lock());
+        kept->push_front(std::move(mountPoints));
+        if (kept->size() > 4) {
+            localStore.deleteInBackground(std::move(kept->back().dir));
+            kept->pop_back();
+        }
+    }
+
+    std::optional<MountPoints> takeMountPoints(const StorePathSet & wanted) override
+    {
+        auto kept(localStore.keptMountPoints.lock());
+        auto best = kept->end();
+        /* What to make or delete. More than half of the number of inputs is not worth it. */
+        size_t bestWork = wanted.size() / 2;
+        for (auto i = kept->begin(); i != kept->end(); ++i) {
+            size_t common = std::ranges::count_if(wanted, [&](auto & p) { return i->names.contains(p); });
+            if (auto work = wanted.size() + i->names.size() - 2 * common; work < bestWork) {
+                best = i;
+                bestWork = work;
+            }
+        }
+        if (best == kept->end())
+            return std::nullopt;
+        auto res = std::move(*best);
+        kept->erase(best);
+        return res;
+    }
 };
 
 } // namespace

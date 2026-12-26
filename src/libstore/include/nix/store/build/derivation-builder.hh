@@ -8,6 +8,7 @@
 #include "nix/store/daemon.hh"
 #include "nix/store/derivation-options.hh"
 #include "nix/store/build/derivation-building-misc.hh"
+#include "nix/store/build/mount-points.hh"
 #include "nix/store/derivations.hh"
 #include "nix/store/parsed-derivations.hh"
 #include "nix/util/processes.hh"
@@ -400,6 +401,22 @@ struct BuildingStore : StoreDirConfig
     virtual void deleteInBackground(std::filesystem::path path)
     {
         deletePath(path);
+    }
+
+    /**
+     * Keep mount points for a later build of the same client.
+     */
+    virtual void keepMountPoints(MountPoints mountPoints)
+    {
+        deletePath(mountPoints.dir);
+    }
+
+    /**
+     * @returns the kept mount points that fit best, if any do.
+     */
+    virtual std::optional<MountPoints> takeMountPoints(const StorePathSet & wanted)
+    {
+        return std::nullopt;
     }
 
     std::filesystem::path toRealPath(const StorePath & storePath) const

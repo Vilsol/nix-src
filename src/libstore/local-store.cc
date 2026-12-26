@@ -537,6 +537,8 @@ void LocalStore::deleteInBackground(std::filesystem::path path)
 
 void LocalStore::finishDeletions()
 {
+    for (auto & i : std::exchange(*keptMountPoints.lock(), {}))
+        deleteInBackground(std::move(i.dir));
     std::thread thread;
     {
         auto trash(_trash.lock());
