@@ -153,7 +153,10 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs(LocalStore & localStore)
 
     std::map<std::string, std::variant<AlreadyRegistered, PerhapsNeedToRegister>> outputReferencesIfUnregistered;
     std::map<std::string, PosixStat> outputStats;
-    for (auto & [outputName, _] : drv.outputs) {
+    /* The NAR hashes of input-addressed outputs, computed while
+       scanning for references. Not valid if hashes are rewritten. */
+    std::map<std::string, HashResult> narHashes;
+    for (auto & [outputName, output] : drv.outputs) {
         auto scratchOutput = get(scratchOutputs, outputName);
         assert(scratchOutput);
         auto actualPath = realPathInHost(*scratchOutput);
@@ -220,9 +223,15 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs(LocalStore & localStore)
         else {
             debug("scanning for references for output '%s' in temp location %s", outputName, PathFmt(actualPath));
 
-            /* Pass blank Sink as we are not ready to hash data at this stage. */
-            NullSink blank;
-            references = scanForReferences(blank, actualPath, referenceablePaths);
+            if (std::holds_alternative<DerivationOutput::InputAddressed>(output.raw)) {
+                HashSink hashSink{HashAlgorithm::SHA256};
+                references = scanForReferences(hashSink, actualPath, referenceablePaths);
+                narHashes.insert_or_assign(outputName, hashSink.finish());
+            } else {
+                /* Pass blank Sink as we are not ready to hash data at this stage. */
+                NullSink blank;
+                references = scanForReferences(blank, actualPath, referenceablePaths);
+            }
         }
 
         StringSet referencedOutputs;
@@ -471,10 +480,13 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs(LocalStore & localStore)
                         outputRewrites.insert_or_assign(
                             std::string{scratchPath->hashPart()}, std::string{requiredFinalPath.hashPart()});
                     rewriteOutput(outputRewrites);
-                    HashResult narHashAndSize = hashPath(
-                        {makeFSSourceAccessor(actualPath), CanonPath::root},
-                        FileSerialisationMethod::NixArchive,
-                        HashAlgorithm::SHA256);
+                    auto knownHash = get(narHashes, outputName);
+                    HashResult narHashAndSize = knownHash && outputRewrites.empty()
+                                                    ? *knownHash
+                                                    : hashPath(
+                                                          {makeFSSourceAccessor(actualPath), CanonPath::root},
+                                                          FileSerialisationMethod::NixArchive,
+                                                          HashAlgorithm::SHA256);
                     ValidPathInfo newInfo0{requiredFinalPath, {*store, narHashAndSize.hash}};
                     newInfo0.narSize = narHashAndSize.numBytesDigested;
                     auto refs = rewriteRefs();
@@ -515,16 +527,19 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs(LocalStore & localStore)
             output->raw);
 
         /* FIXME: set proper permissions in restorePath() so
-            we don't have to do another traversal. */
-        canonicalisePathMetaData(
-            actualPath,
-            {
+            we don't have to do another traversal. Input-addressed
+            outputs have not changed since the first one, except by
+            rewriteOutput(), which does this itself. */
+        if (!std::holds_alternative<DerivationOutput::InputAddressed>(output->raw))
+            canonicalisePathMetaData(
+                actualPath,
+                {
 #ifndef _WIN32
-                // builder UIDs are already dealt with
-                .uidRange = std::nullopt,
+                    // builder UIDs are already dealt with
+                    .uidRange = std::nullopt,
 #endif
-                NIX_WHEN_SUPPORT_ACLS(localSettings.ignoredAcls)},
-            inodesSeen);
+                    NIX_WHEN_SUPPORT_ACLS(localSettings.ignoredAcls)},
+                inodesSeen);
 
         /* Calculate where we'll move the output files. In the checking case we
            will leave leave them where they are, for now, rather than move to
