@@ -14,6 +14,10 @@
 #include "nix/util/source-accessor.hh"
 #include "nix/util/topo-sort.hh"
 
+#ifdef __linux__
+#  include "linux/output-tree.hh"
+#endif
+
 namespace nix {
 
 void DerivationBuilderImpl::anchor() {}
@@ -156,6 +160,42 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs(LocalStore & localStore)
     /* The NAR hashes of input-addressed outputs, computed while
        scanning for references. Not valid if hashes are rewritten. */
     std::map<std::string, HashResult> narHashes;
+#ifdef __linux__
+    /* What is known about the files of outputs that are directories,
+       until the files change. */
+    std::map<std::string, OutputTree> outputTrees;
+#endif
+
+    /* Canonicalise the metadata of an output, and return its contents.
+       `hashFiles` prepares for `optimisePath()`. */
+    auto canonicalise = [&](const std::string & outputName,
+                            const std::filesystem::path & path,
+                            const CanonicalizePathMetadataOptions & options,
+                            [[maybe_unused]] bool hashFiles) -> SourcePath {
+#ifdef __linux__
+        outputTrees.erase(outputName);
+        if (S_ISDIR(lstat(path).st_mode))
+            return outputTrees
+                .try_emplace(
+                    outputName,
+                    path,
+                    options,
+                    inodesSeen,
+                    hashFiles && buildMode == bmNormal && localSettings.autoOptimiseStore)
+                .first->second.contents();
+#endif
+        canonicalisePathMetaData(path, options, inodesSeen);
+        return {makeFSSourceAccessor(path)};
+    };
+
+    /* To be called when these contents have been read. */
+    auto forgetContents = [&]([[maybe_unused]] const std::string & outputName) {
+#ifdef __linux__
+        if (auto tree = get(outputTrees, outputName))
+            tree->forgetContents();
+#endif
+    };
+
     for (auto & [outputName, output] : drv.outputs) {
         auto scratchOutput = get(scratchOutputs, outputName);
         assert(scratchOutput);
@@ -200,17 +240,20 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs(LocalStore & localStore)
                 outputName);
 #endif
 
+        bool isInputAddressed = std::holds_alternative<DerivationOutput::InputAddressed>(output.raw);
+
         /* Canonicalise first.  This ensures that the path we're
            rewriting doesn't contain a hard link to /etc/shadow or
            something like that. */
-        canonicalisePathMetaData(
+        auto contents = canonicalise(
+            outputName,
             actualPath,
             {
 #ifndef _WIN32
                 .uidRange = buildUser ? std::optional(buildUser->getUIDRange()) : std::nullopt,
 #endif
                 NIX_WHEN_SUPPORT_ACLS(localSettings.ignoredAcls)},
-            inodesSeen);
+            isInputAddressed);
 
         bool discardReferences = false;
         if (auto udr = get(drvOptions.unsafeDiscardReferences, outputName)) {
@@ -223,16 +266,17 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs(LocalStore & localStore)
         else {
             debug("scanning for references for output '%s' in temp location %s", outputName, PathFmt(actualPath));
 
-            if (std::holds_alternative<DerivationOutput::InputAddressed>(output.raw)) {
+            if (isInputAddressed) {
                 HashSink hashSink{HashAlgorithm::SHA256};
-                references = scanForReferences(hashSink, actualPath, referenceablePaths);
+                references = scanForReferences(hashSink, contents, referenceablePaths);
                 narHashes.insert_or_assign(outputName, hashSink.finish());
             } else {
                 /* Pass blank Sink as we are not ready to hash data at this stage. */
                 NullSink blank;
-                references = scanForReferences(blank, actualPath, referenceablePaths);
+                references = scanForReferences(blank, contents, referenceablePaths);
             }
         }
+        forgetContents(outputName);
 
         StringSet referencedOutputs;
         for (auto & r : references)
@@ -345,6 +389,9 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs(LocalStore & localStore)
                 restorePath(tmpPath, *source);
                 deletePath(actualPath);
                 movePath(tmpPath, actualPath);
+#ifdef __linux__
+                outputTrees.erase(outputName);
+#endif
 
                 /* FIXME: set proper permissions in restorePath() so
                    we don't have to do another traversal. */
@@ -443,6 +490,7 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs(LocalStore & localStore)
                     HashAlgorithm::SHA256);
                 newInfo0.narHash = narHashAndSize.hash;
                 newInfo0.narSize = narHashAndSize.numBytesDigested;
+                forgetContents(outputName);
             }
 
             assert(newInfo0.ca);
@@ -466,6 +514,9 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs(LocalStore & localStore)
                of thumb is that actualPath points to the current location of the stuff
                that we'll end up registering. */
             actualPath = std::move(tmpOutput);
+#ifdef __linux__
+            outputTrees.erase(outputName);
+#endif
         };
 
         ValidPathInfo newInfo = std::visit(
@@ -650,9 +701,13 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs(LocalStore & localStore)
                     debug("unreferenced input: '%1%'", store->printStorePath(i));
             }
 
-            if (!localStore.isValidPath(newInfo.path))
-                localStore.optimisePath(
-                    store->toRealPath(newInfo.path), NoRepair); // FIXME: combine with scanForReferences()
+            if (!localStore.isValidPath(newInfo.path)) {
+                OutputTree * tree = nullptr;
+#ifdef __linux__
+                tree = get(outputTrees, outputName);
+#endif
+                localStore.optimisePath(store->toRealPath(newInfo.path), NoRepair, tree);
+            }
 
             newInfo.deriver = drvPath;
             newInfo.ultimate = true;

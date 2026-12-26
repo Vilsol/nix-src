@@ -114,3 +114,24 @@ clearCacheCache
 expectStderr 1 substitute "${substituted[0]}" | grepQuiet "hash mismatch"
 [[ -z $(ls "$NIX_STORE_DIR/.links") ]]
 [[ ! -e ${substituted[0]} ]]
+
+# The files of a new output are linked before it is registered, by several threads if there are many.
+clearStore
+# shellcheck disable=SC2016
+builder='mkdir $out; cd $out
+    for d in $(seq 40); do mkdir d$d; for f in $(seq 20); do echo $((f * d % 50)) > d$d/f$f; ln -s $((f * d % 50)) d$d/l$f; done; done
+    mkdir modes modes/dir; echo 1 > modes/exe; chmod 755 modes/exe; echo 1 > modes/f; chmod 000 modes/f; ln modes/f modes/hard; echo 1 > modes/dir/f; chmod 000 modes/dir
+    head -c 100000 /dev/zero > large; echo tmp > .tmp-link'
+outputs=()
+for name in plain linked1 linked2; do
+    # shellcheck disable=SC2016
+    outputs+=("$(echo 'with import '"${config_nix}"'; { name, builder }: mkDerivation { inherit name; builder = builtins.toFile "builder" builder; }' | nix-build - --no-out-link --argstr name "$name" --argstr builder "$builder" "$([[ $name = plain ]] && echo --no-auto-optimise-store || echo --auto-optimise-store)")")
+done
+nix store verify --no-trust "${outputs[@]}"
+[[ $(nix path-info --json "${outputs[@]}" | jq '[.. | .narHash? // empty] | unique | length') = 1 ]]
+[[ $(find "${outputs[0]}" -type f -links 1 | wc -l) -gt 800 ]]
+[[ -z $(find "${outputs[@]:1}" -type f -links -3) ]] || fail "not all files are linked"
+[[ -z $(find "${outputs[@]}" -type d ! -perm 555) ]]
+[[ -z $(find "${outputs[@]}" -type f ! -perm 444 ! -perm 555) ]]
+[[ $(find "${outputs[@]}" -exec stat --format=%Y {} + | sort -u) = 1 ]]
+[[ -x ${outputs[1]}/modes/exe && ! -x ${outputs[1]}/modes/f ]]

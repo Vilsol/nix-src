@@ -38,6 +38,7 @@ struct OptimiseStats
 };
 
 struct LocalSettings;
+class OutputTree;
 
 struct LocalBuildStoreConfig : virtual LocalFSStoreConfig
 {
@@ -509,8 +510,10 @@ public:
     /**
      * Optimise a single store path. Optionally, test the encountered
      * symlinks for corruption.
+     *
+     * @param tree What is known about its files, if it isn't valid yet.
      */
-    void optimisePath(const std::filesystem::path & path, RepairFlag repair);
+    void optimisePath(const std::filesystem::path & path, RepairFlag repair, OutputTree * tree = nullptr);
 
     /**
      * Let another thread delete something that nobody has to wait for,

@@ -9,6 +9,7 @@
 
 #include "nix/util/types.hh"
 #include "nix/util/error.hh"
+#include "nix/util/file-system.hh"
 #include "nix/store/config.hh"
 
 namespace nix {
@@ -71,6 +72,21 @@ void canonicalisePathMetaData(
 void canonicalisePathMetaData(const std::filesystem::path & path, CanonicalizePathMetadataOptions options);
 
 void canonicaliseTimestampAndPermissions(const std::filesystem::path & path);
+
+#ifndef _WIN32
+/**
+ * Canonicalise the metadata of an open regular file or directory (not of its children). The owner is not checked.
+ *
+ * @param st Its current status.
+ */
+void canonicaliseMetaDataOfFile(Descriptor fd, const PosixStat & st, const CanonicalizePathMetadataOptions & options);
+
+/**
+ * The same for a symlink in a directory that nobody else can change.
+ */
+void canonicaliseMetaDataOfSymlink(
+    Descriptor dirFd, const std::string & name, const PosixStat & st, const CanonicalizePathMetadataOptions & options);
+#endif
 
 class RestoreSinkHooks;
 

@@ -69,12 +69,17 @@ struct BufferingSink final : BufferedSink
 
 StorePathSet scanForReferences(Sink & toTee, const std::filesystem::path & path, const StorePathSet & refs)
 {
+    return scanForReferences(toTee, SourcePath{makeFSSourceAccessor(absPath(path))}, refs);
+}
+
+StorePathSet scanForReferences(Sink & toTee, const SourcePath & path, const StorePathSet & refs)
+{
     PathRefScanSink refsSink = PathRefScanSink::fromPaths(refs);
     BufferingSink bufferedRefsSink{refsSink};
     TeeSink sink{bufferedRefsSink, toTee};
 
     /* Look for the hashes in the NAR dump of the path. */
-    dumpPath(path, sink);
+    path.dumpPath(sink);
     bufferedRefsSink.flush();
 
     return refsSink.getResultPaths();

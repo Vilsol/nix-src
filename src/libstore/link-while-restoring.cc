@@ -53,6 +53,28 @@ LinkedFiles::~LinkedFiles()
     }
 }
 
+void beginNarOfFile(Sink & sink, uint64_t size, bool executable)
+{
+    sink << narVersionMagic1 << "(" << "type" << "regular";
+    if (executable)
+        sink << "executable" << "";
+    sink << "contents" << size;
+}
+
+Hash finishNarOfFile(HashSink & sink, uint64_t size)
+{
+    writePadding(size, sink);
+    sink << ")";
+    return sink.finish().hash;
+}
+
+Hash hashNarOfSymlink(std::string_view target)
+{
+    HashSink sink(HashAlgorithm::SHA256);
+    sink << narVersionMagic1 << "(" << "type" << "symlink" << "target" << target << ")";
+    return sink.finish().hash;
+}
+
 #if CAN_LINK_SYMLINK
 
 class LinkingRestoreHooks : public RestoreSinkHooks
@@ -78,23 +100,6 @@ class LinkingRestoreHooks : public RestoreSinkHooks
     static mode_t fileMode(bool executable)
     {
         return S_IFREG | (executable ? 0555 : 0444);
-    }
-
-    /* The same hashes as those of `optimisePath_()`: of the file as a NAR. */
-
-    static void beginFile(Sink & sink, uint64_t size, bool executable)
-    {
-        sink << narVersionMagic1 << "(" << "type" << "regular";
-        if (executable)
-            sink << "executable" << "";
-        sink << "contents" << size;
-    }
-
-    static Hash endFile(HashSink & sink, uint64_t size)
-    {
-        writePadding(size, sink);
-        sink << ")";
-        return sink.finish().hash;
     }
 
     std::filesystem::path linkPath() const
@@ -150,17 +155,15 @@ public:
     createRegularFile(Descriptor parentFd, const OsFilename & name, std::string_view contents, bool executable) override
     {
         HashSink sink(HashAlgorithm::SHA256);
-        beginFile(sink, contents.size(), executable);
+        beginNarOfFile(sink, contents.size(), executable);
         sink(contents);
-        current = {endFile(sink, contents.size()), fileMode(executable), contents.size()};
+        current = {finishNarOfFile(sink, contents.size()), fileMode(executable), contents.size()};
         return linkCurrent(parentFd, name);
     }
 
     bool createSymlink(Descriptor parentFd, const OsFilename & name, const std::string & target) override
     {
-        HashSink sink(HashAlgorithm::SHA256);
-        sink << narVersionMagic1 << "(" << "type" << "symlink" << "target" << target << ")";
-        current = {sink.finish().hash, S_IFLNK | 0777, target.size()};
+        current = {hashNarOfSymlink(target), S_IFLNK | 0777, target.size()};
         return linkCurrent(parentFd, name);
     }
 
@@ -168,7 +171,7 @@ public:
     {
         current = {Hash(HashAlgorithm::SHA256), fileMode(executable), size};
         largeSink.emplace(HashAlgorithm::SHA256);
-        beginFile(*largeSink, size, executable);
+        beginNarOfFile(*largeSink, size, executable);
         return &*largeSink;
     }
 
@@ -177,7 +180,7 @@ public:
         Finally reset([&]() { current.reset(); });
 
         if (largeSink) {
-            current->hash = endFile(*largeSink, current->size);
+            current->hash = finishNarOfFile(*largeSink, current->size);
             largeSink.reset();
         }
 

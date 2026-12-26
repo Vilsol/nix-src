@@ -11,6 +11,14 @@ namespace nix {
 
 class RestoreSinkHooks;
 
+/*
+ * The files in `.links` are named after the hash of their NAR.
+ */
+
+void beginNarOfFile(Sink & sink, uint64_t size, bool executable);
+Hash finishNarOfFile(HashSink & sink, uint64_t size);
+Hash hashNarOfSymlink(std::string_view target);
+
 /**
  * What `linkWhileRestoring()` did.
  */

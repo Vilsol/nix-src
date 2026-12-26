@@ -104,7 +104,8 @@ stripXAttrs(const T & pathOrFd, const StringSet & ignoredAcls, FinalSymlink fina
         for (auto & eaName : tokenizeString<Strings>(std::string_view(eaBuf.data(), eaSize), "\0"sv)) {
             if (ignoredAcls.count(eaName))
                 continue;
-            if (removeXAttr(pathOrFd, eaName.c_str(), finalSymlink) == -1)
+            /* Another thread may have removed it from a hard link to the same file. */
+            if (removeXAttr(pathOrFd, eaName.c_str(), finalSymlink) == -1 && errno != ENODATA)
                 throw SysError([&]() {
                     return HintFmt(
                         "removing extended attribute '%s' from %s",
@@ -203,6 +204,50 @@ static void setStoreWriteTime(Descriptor fd)
     if (::futimens(fd, times) == -1)
         throw SysError([&]() {
             return HintFmt("changing modification time of %s (using `futimens`)", PathFmt(descriptorToPath(fd)));
+        });
+}
+
+void canonicaliseMetaDataOfFile(Descriptor fd, const PosixStat & st, const CanonicalizePathMetadataOptions & options)
+{
+#  if NIX_SUPPORT_ACL
+    stripXAttrs(fd, options.ignoredAcls);
+#  endif
+
+    mode_t mode = st.st_mode & ~S_IFMT;
+    bool isDir = S_ISDIR(st.st_mode);
+    if ((mode != 0444 || isDir) && mode != 0555
+        && ::fchmod(fd, 0444 | (st.st_mode & S_IXUSR || isDir ? 0111 : 0)) == -1)
+        throw SysError([&]() { return HintFmt("setting permissions on %s", PathFmt(descriptorToPath(fd))); });
+
+    if (st.st_mtime != mtimeStore)
+        setStoreWriteTime(fd);
+
+    if (st.st_uid != geteuid() && ::fchown(fd, geteuid(), getegid()) == -1)
+        throw SysError(
+            [&]() { return HintFmt("changing owner of %1% to %2%", PathFmt(descriptorToPath(fd)), geteuid()); });
+}
+
+void canonicaliseMetaDataOfSymlink(
+    Descriptor dirFd, const std::string & name, const PosixStat & st, const CanonicalizePathMetadataOptions & options)
+{
+#  if NIX_SUPPORT_ACL
+    /* glibc has no wrapper for `listxattrat()` yet. */
+    stripXAttrs<std::filesystem::path>("/proc/self/fd/" + std::to_string(dirFd) + "/" + name, options.ignoredAcls);
+#  endif
+
+    if (st.st_mtime != mtimeStore) {
+        struct ::timespec times[2] = {
+            {.tv_sec = 0, .tv_nsec = UTIME_OMIT}, /* Leave alone. tv_sec is ignored. */
+            {.tv_sec = mtimeStore, .tv_nsec = 0},
+        };
+        if (::utimensat(dirFd, name.c_str(), times, AT_SYMLINK_NOFOLLOW) == -1)
+            throw SysError(
+                [&]() { return HintFmt("changing modification time of %s", PathFmt(descriptorToPath(dirFd) / name)); });
+    }
+
+    if (st.st_uid != geteuid() && ::fchownat(dirFd, name.c_str(), geteuid(), getegid(), AT_SYMLINK_NOFOLLOW) == -1)
+        throw SysError([&]() {
+            return HintFmt("changing owner of %1% to %2%", PathFmt(descriptorToPath(dirFd) / name), geteuid());
         });
 }
 #endif

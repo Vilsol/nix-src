@@ -14,6 +14,9 @@
 #ifdef __APPLE__
 #  include <regex>
 #endif
+#ifdef __linux__
+#  include "linux/output-tree.hh"
+#endif
 
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -359,13 +362,22 @@ void LocalStore::optimiseStore()
     notice("%s freed by hard-linking %d files", renderSize(stats.bytesFreed.load()), stats.filesLinked.load());
 }
 
-void LocalStore::optimisePath(const std::filesystem::path & path, RepairFlag repair)
+void LocalStore::optimisePath(const std::filesystem::path & path, RepairFlag repair, [[maybe_unused]] OutputTree * tree)
 {
     OptimiseStats stats;
     InodeHash inodeHash;
 
-    if (config->getLocalSettings().autoOptimiseStore)
-        optimisePath_(nullptr, stats, path, inodeHash, repair);
+    if (!config->getLocalSettings().autoOptimiseStore)
+        return;
+
+#ifdef __linux__
+    if (tree && !repair && tree->link(path, linksDir, [&](const std::filesystem::path & file) {
+            optimisePath_(nullptr, stats, file, inodeHash, repair);
+        }))
+        return;
+#endif
+
+    optimisePath_(nullptr, stats, path, inodeHash, repair);
 }
 
 } // namespace nix
