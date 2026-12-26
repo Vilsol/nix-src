@@ -20,6 +20,7 @@ suites += {
     'build-paths.sh',
     'flake-in-submodule.sh',
     'prefetch.sh',
+    'fetch-in-background.sh',
     'eval-cache.sh',
     'search-root.sh',
     'config.sh',

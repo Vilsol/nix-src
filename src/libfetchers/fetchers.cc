@@ -181,6 +181,11 @@ bool Input::isDirect() const
     return !scheme || scheme->isDirect(*this);
 }
 
+bool Input::canPrefetch() const
+{
+    return scheme && scheme->canPrefetch();
+}
+
 bool Input::isLocked(const Settings & settings) const
 {
     return scheme && scheme->isLocked(settings, *this);

@@ -62,6 +62,8 @@
 #include "nix/util/types.hh"
 #include "nix/util/util.hh"
 
+#include "prefetch.hh"
+
 namespace nix {
 struct SourceAccessor;
 
@@ -419,11 +421,14 @@ static Flake getFlake(
     const FlakeRef & originalRef,
     fetchers::UseRegistries useRegistries,
     const InputAttrPath & lockRootAttrPath,
-    bool requireLockable)
+    bool requireLockable,
+    InputPrefetcher * prefetcher = nullptr)
 {
     // Fetch a lazy tree first.
+    auto prefetched = prefetcher ? prefetcher->get(originalRef.input) : std::nullopt;
     auto cachedInput =
-        state.inputCache->getAccessor(state.fetchSettings, *state.store, originalRef.input, useRegistries);
+        prefetched ? std::move(prefetched->input)
+                   : state.inputCache->getAccessor(state.fetchSettings, *state.store, originalRef.input, useRegistries);
 
     auto subdir = fetchers::maybeGetStrAttr(cachedInput.extraAttrs, "dir").value_or(originalRef.subdir);
     auto resolvedRef = FlakeRef(std::move(cachedInput.resolvedInput), subdir);
@@ -444,6 +449,9 @@ static Flake getFlake(
         cachedInput.accessor = cachedInput2.accessor;
         lockedRef = FlakeRef(std::move(cachedInput2.lockedInput), newLockedRef->subdir);
     }
+
+    if (prefetched)
+        prefetched->waitUntilCopied();
 
     // Re-parse flake.nix from the store.
     return readFlake(
@@ -520,6 +528,8 @@ LockedFlake lockFlake(
 
         std::vector<FlakeRef> parents;
 
+        std::optional<InputPrefetcher> prefetcher;
+
         std::function<void(
             const FlakeInputs & flakeInputs,
             ref<Node> node,
@@ -584,6 +594,47 @@ LockedFlake lockFlake(
                         "input '%s' has an override for a non-existent input '%s'",
                         printInputAttrPath(inputAttrPathPrefix),
                         follow);
+            }
+
+            /* Do we have an entry in the existing lock file?
+               And the input is not in updateInputs? */
+            auto findOldLock = [&](const NonEmptyInputAttrPath & inputAttrPath) -> std::shared_ptr<LockedNode> {
+                if (oldNode && !lockFlags.inputUpdates.count(inputAttrPath))
+                    if (auto oldLock2 = get(oldNode->inputs, inputAttrPath.inputName()))
+                        if (auto oldLock3 = std::get_if<0>(&*oldLock2))
+                            return *oldLock3;
+                return nullptr;
+            };
+
+            /* Already start to fetch the inputs that the loop below is
+               going to need. It fetches those that are missed here,
+               and throws the error if there is one. */
+            std::vector<fetchers::Input> toPrefetch;
+            for (auto & [id, input2] : flakeInputs)
+                try {
+                    auto inputAttrPath = NonEmptyInputAttrPath::append(inputAttrPathPrefix, id);
+                    auto i = overrides.find(inputAttrPath);
+                    auto & input = i != overrides.end() ? i->second.input : input2;
+                    if (input.follows)
+                        continue;
+                    auto ref =
+                        input.ref ? *input.ref : FlakeRef::fromAttrs({{"type", "indirect"}, {"id", std::string(id)}});
+                    if (ref.input.isRelative())
+                        continue;
+                    if (auto oldLock = findOldLock(inputAttrPath);
+                        oldLock && oldLock->originalRef.canonicalize() == ref.canonicalize()
+                        && !explicitCliOverrides.contains(inputAttrPath))
+                        continue;
+                    if (!lockFlags.allowUnlocked && !ref.input.isLocked(state.fetchSettings))
+                        break;
+                    toPrefetch.push_back(ref.input);
+                } catch (Error &) {
+                    break;
+                }
+            if (toPrefetch.size() > 1) {
+                if (!prefetcher)
+                    prefetcher.emplace(state, useRegistriesInputs);
+                prefetcher->start(toPrefetch);
             }
 
             /* Go over the flake inputs, resolve/fetch them if
@@ -654,20 +705,19 @@ LockedFlake lockFlake(
                         if (auto resolvedPath = resolveRelativePath()) {
                             return readFlake(state, ref, ref, ref, *resolvedPath, inputAttrPath);
                         } else {
-                            return getFlake(state, ref, useRegistriesInputs, inputAttrPath, true);
+                            return getFlake(
+                                state,
+                                ref,
+                                useRegistriesInputs,
+                                inputAttrPath,
+                                true,
+                                prefetcher ? &*prefetcher : nullptr);
                         }
                     };
 
-                    /* Do we have an entry in the existing lock file?
-                       And the input is not in updateInputs? */
-                    std::shared_ptr<LockedNode> oldLock;
-
                     updatesUsed.insert(inputAttrPath);
 
-                    if (oldNode && !lockFlags.inputUpdates.count(nonEmptyInputAttrPath))
-                        if (auto oldLock2 = get(oldNode->inputs, id))
-                            if (auto oldLock3 = std::get_if<0>(&*oldLock2))
-                                oldLock = *oldLock3;
+                    auto oldLock = findOldLock(nonEmptyInputAttrPath);
 
                     if (oldLock && oldLock->originalRef.canonicalize() == input.ref->canonicalize()
                         && oldLock->parentInputAttrPath == overriddenParentPath && !hasCliOverride) {
@@ -829,14 +879,22 @@ LockedFlake lockFlake(
                                 if (auto resolvedPath = resolveRelativePath()) {
                                     return {*resolvedPath, *input.ref};
                                 } else {
-                                    auto cachedInput = state.inputCache->getAccessor(
-                                        state.fetchSettings, *state.store, input.ref->input, useRegistriesInputs);
+                                    auto prefetched = prefetcher ? prefetcher->get(input.ref->input) : std::nullopt;
+                                    auto cachedInput = prefetched ? std::move(prefetched->input)
+                                                                  : state.inputCache->getAccessor(
+                                                                        state.fetchSettings,
+                                                                        *state.store,
+                                                                        input.ref->input,
+                                                                        useRegistriesInputs);
 
                                     auto resolvedRef =
                                         FlakeRef(std::move(cachedInput.resolvedInput), input.ref->subdir);
                                     auto lockedRef = FlakeRef(std::move(cachedInput.lockedInput), input.ref->subdir);
 
                                     warnRegistry(resolvedRef);
+
+                                    if (prefetched)
+                                        prefetched->waitUntilCopied();
 
                                     return {
                                         state.storePath(state.mountInput(

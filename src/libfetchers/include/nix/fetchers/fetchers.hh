@@ -76,6 +76,11 @@ public:
     bool isDirect() const;
 
     /**
+     * See `InputScheme::canPrefetch()`.
+     */
+    bool canPrefetch() const;
+
+    /**
      * Return whether this is a "locked" input, that is, it has
      * attributes like a Git revision or NAR hash that uniquely
      * identify its contents.
@@ -261,6 +266,16 @@ struct InputScheme
     virtual bool isDirect(const Input & input) const
     {
         return true;
+    }
+
+    /**
+     * Whether `getAccessor()` can be called in the background, that is,
+     * it doesn't run programs that write to the terminal or ask for a
+     * password.
+     */
+    virtual bool canPrefetch() const
+    {
+        return false;
     }
 
     virtual std::optional<std::string> getFingerprint(Store & store, const Input & input) const

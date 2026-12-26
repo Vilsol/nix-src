@@ -277,6 +277,11 @@ struct CurlInputScheme : InputScheme
                || hasSuffix(path, ".tar.zst");
     }
 
+    bool canPrefetch() const override
+    {
+        return true;
+    }
+
     virtual bool isValidURL(const ParsedURL & url, bool requireTree) const = 0;
 
     static const StringSet specialParams;

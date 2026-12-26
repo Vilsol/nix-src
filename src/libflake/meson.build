@@ -38,6 +38,7 @@ sources = files(
   'flake.cc',
   'flakeref.cc',
   'lockfile.cc',
+  'prefetch.cc',
   'provenance.cc',
   'settings.cc',
   'url-name.cc',
