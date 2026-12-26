@@ -49,10 +49,7 @@ void ChrootDerivationBuilder::prepareSandbox()
     // Start with the default sandbox paths
     pathsInChroot = getPathsInSandbox();
 
-    for (auto & i : inputPaths) {
-        auto p = store->printStorePath(i);
-        pathsInChroot.insert_or_assign(p, ChrootPath{.source = store->toRealPath(i)});
-    }
+    addInputsToSandbox();
 
     /* If we're repairing, checking or rebuilding part of a
        multiple-outputs derivation, it's possible that we're
@@ -67,6 +64,14 @@ void ChrootDerivationBuilder::prepareSandbox()
            removing it.  */
         if (i.second.second)
             pathsInChroot.erase(store->printStorePath(*i.second.second));
+    }
+}
+
+void ChrootDerivationBuilder::addInputsToSandbox()
+{
+    for (auto & i : inputPaths) {
+        auto p = store->printStorePath(i);
+        pathsInChroot.insert_or_assign(p, ChrootPath{.source = store->toRealPath(i)});
     }
 }
 

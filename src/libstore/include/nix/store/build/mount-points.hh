@@ -4,12 +4,13 @@
 #include "nix/store/path.hh"
 
 #include <filesystem>
+#include <memory>
 
 namespace nix {
 
 /**
  * The store directory of a finished sandbox, which still has the
- * directories that its inputs were mounted on. Making and deleting
+ * directories and files that its inputs were mounted on. Making and deleting
  * thousands of them takes longer than mounting.
  */
 struct MountPoints
@@ -25,7 +26,7 @@ struct MountPoints
         return dir / "store";
     }
 
-    StorePathSet names;
+    std::shared_ptr<const StorePathSet> names;
 };
 
 } // namespace nix

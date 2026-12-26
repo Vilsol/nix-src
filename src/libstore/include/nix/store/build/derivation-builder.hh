@@ -106,7 +106,8 @@ struct DerivationBuilderParams
      * All input paths (that is, the union of FS closures of the
      * immediate input paths).
      */
-    const StorePathSet & inputPaths;
+    const std::shared_ptr<const StorePathSet> sharedInputPaths;
+    const StorePathSet & inputPaths = *sharedInputPaths;
 
     const std::map<std::string, InitialOutput> initialOutputs;
 

@@ -30,6 +30,11 @@ public:
 
     PathsInChroot pathsInChroot;
 
+    /**
+     * Add the inputs to `pathsInChroot`.
+     */
+    virtual void addInputsToSandbox();
+
     inline bool needsHashRewrite() override
     {
         return false;

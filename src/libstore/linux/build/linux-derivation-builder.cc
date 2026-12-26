@@ -18,6 +18,7 @@
 #include "nix/util/system-error.hh"
 
 #include <algorithm>
+#include <boost/unordered/unordered_flat_map.hpp>
 #include <string_view>
 #include <cassert>
 #include <cstdint>
@@ -413,24 +414,29 @@ static void doBind(
 }
 
 /**
- * Bind-mount a directory or regular file onto a new name in an open
- * directory, with far fewer system calls than doBind().
+ * Bind-mount a directory or regular file onto the same name in another
+ * open directory, with far fewer system calls than doBind().
  *
- * @param exists There already is a directory with this name, and the source is one too.
+ * @param exists There already is something of the same type with this name.
  *
  * @return false if doBind() has to do it.
  */
-static bool tryBindIn(const std::filesystem::path & source, Descriptor parentFd, const char * name, bool exists)
+static bool tryBindIn(Descriptor sourceParentFd, Descriptor parentFd, const char * name, bool exists)
 {
     AutoCloseFD treeFd =
-        ::open_tree(AT_FDCWD, source.c_str(), OPEN_TREE_CLONE | AT_RECURSIVE | OPEN_TREE_CLOEXEC | AT_SYMLINK_NOFOLLOW);
+        ::open_tree(sourceParentFd, name, OPEN_TREE_CLONE | AT_RECURSIVE | OPEN_TREE_CLOEXEC | AT_SYMLINK_NOFOLLOW);
+    if (exists) {
+        if (treeFd && ::move_mount(treeFd.get(), "", parentFd, name, MOVE_MOUNT_F_EMPTY_PATH) == 0)
+            return true;
+        /* A path that has been made again can be of another type. */
+        if (::unlinkat(parentFd, name, 0) == -1)
+            ::unlinkat(parentFd, name, AT_REMOVEDIR);
+    }
     if (!treeFd)
         return false;
 
-    auto st = exists ? PosixStat{} : nix::fstat(treeFd.get());
-    if (exists)
-        ;
-    else if (S_ISDIR(st.st_mode)) {
+    auto st = nix::fstat(treeFd.get());
+    if (S_ISDIR(st.st_mode)) {
         if (::mkdirat(parentFd, name, 0777) == -1)
             return false;
     } else if (S_ISREG(st.st_mode)) {
@@ -442,7 +448,9 @@ static bool tryBindIn(const std::filesystem::path & source, Descriptor parentFd,
 
     if (::move_mount(treeFd.get(), "", parentFd, name, MOVE_MOUNT_F_EMPTY_PATH) == -1)
         throw SysError(
-            "bind mount from %1% to %2% failed", PathFmt(source), PathFmt(descriptorToPath(parentFd) / name));
+            "bind mount from %1% to %2% failed",
+            PathFmt(descriptorToPath(sourceParentFd) / name),
+            PathFmt(descriptorToPath(parentFd) / name));
 
     return true;
 }
@@ -545,6 +553,22 @@ void ChrootLinuxDerivationBuilder::prepareUser()
     UnixDerivationBuilderImpl::prepareUser();
 }
 
+void ChrootLinuxDerivationBuilder::addInputsToSandbox()
+{
+    inputMounts.assign(inputPaths.size(), InputMount::New);
+
+    /* The inputs take precedence. */
+    std::erase_if(pathsInChroot, [&](auto & i) {
+        auto path = store->maybeParseStorePath(i.first.lexically_normal().native());
+        return path && inputPaths.contains(*path);
+    });
+
+    for (auto & [_, output] : outputsAndOptPaths(drv, *store))
+        if (output.second)
+            if (auto i = inputPaths.find(*output.second); i != inputPaths.end())
+                inputMounts[std::distance(inputPaths.begin(), i)] = InputMount::Skip;
+}
+
 void ChrootLinuxDerivationBuilder::prepareSandbox()
 {
     ChrootDerivationBuilder::prepareSandbox();
@@ -561,6 +585,12 @@ void ChrootLinuxDerivationBuilder::prepareSandbox()
     }
 }
 
+/**
+ * Making the mount points and mounting again is fast enough if there
+ * are only a few inputs.
+ */
+static constexpr size_t minKeptMountPoints = 200;
+
 bool ChrootLinuxDerivationBuilder::canKeepMountPoints()
 {
     /* The builder must not have been able to change the directory (it
@@ -569,8 +599,15 @@ bool ChrootLinuxDerivationBuilder::canKeepMountPoints()
        it must not have anything in common with the outside but the store. */
     return buildUser && buildUser->getUIDCount() == 1 && derivationType.isSandboxed() && buildMode == bmNormal
            && std::ranges::all_of(pathsInChroot, [&](auto & i) {
-                  return i.first == tmpDirInSandbox()
-                         || isInDir(i.second.source.lexically_normal(), store->getRealStoreDir());
+                  if (i.first == tmpDirInSandbox())
+                      return true;
+                  /* Nor may there be a mount over the directory or inside of
+                     an input. What isn't an input can only be in the
+                     directory itself, then the next build deletes it. */
+                  std::filesystem::path storeDir = store->storeDir;
+                  auto target = i.first.lexically_normal();
+                  return isInDir(i.second.source.lexically_normal(), store->getRealStoreDir())
+                         && !isDirOrInDir(storeDir, target) && !isInDir(target.parent_path(), storeDir);
               });
 }
 
@@ -592,6 +629,20 @@ void ChrootLinuxDerivationBuilder::reuseMountPoints()
         chown(chrootStoreDir, 0, buildUser->getGID());
         std::filesystem::remove(spare->dir);
 
+        boost::unordered_flat_map<std::string_view, size_t> reusable;
+        reusable.reserve(inputPaths.size());
+        {
+            size_t n = 0;
+            auto name = spare->names->begin();
+            for (auto & path : inputPaths) {
+                while (name != spare->names->end() && *name < path)
+                    ++name;
+                if (name != spare->names->end() && *name == path && inputMounts[n] == InputMount::New)
+                    reusable.emplace(path.to_string(), n);
+                ++n;
+            }
+        }
+
         AutoCloseDir dir(opendir(chrootStoreDir.c_str()));
         if (!dir)
             throw SysError("opening directory %s", PathFmt(chrootStoreDir));
@@ -605,16 +656,22 @@ void ChrootLinuxDerivationBuilder::reuseMountPoints()
             std::string_view name = entry->d_name;
             if (name == "." || name == "..")
                 continue;
-            auto path = store->maybeParseStorePath(store->storeDir + "/" + std::string(name));
-            bool isMountPoint = entry->d_type == DT_DIR && path && spare->names.contains(*path);
-            if (isMountPoint && pathsInChroot.contains(store->storeDir + "/" + std::string(name)))
-                mountPoints.emplace(name);
-            else if (!isMountPoint || unlinkat(dirfd(dir.get()), entry->d_name, AT_REMOVEDIR) == -1)
-                deletePath(chrootStoreDir / name);
+            /* The builder can't have replaced the mount points, since the
+               directory is sticky. */
+            bool isDir = entry->d_type == DT_DIR;
+            if (isDir || entry->d_type == DT_REG) {
+                if (auto i = reusable.find(name); i != reusable.end()) {
+                    inputMounts[i->second] = InputMount::HasMountPoint;
+                    continue;
+                }
+                if (unlinkat(dirfd(dir.get()), entry->d_name, isDir ? AT_REMOVEDIR : 0) == 0)
+                    continue;
+            }
+            deletePath(chrootStoreDir / name);
         }
     } catch (std::exception & e) {
         debug("cannot use the mount points in %s: %s", PathFmt(spare->dir), e.what());
-        mountPoints.clear();
+        std::ranges::replace(inputMounts, InputMount::HasMountPoint, InputMount::New);
         deletePath(spare->dir);
         deletePath(chrootStoreDir);
         createDir(chrootStoreDir);
@@ -625,8 +682,7 @@ void ChrootLinuxDerivationBuilder::reuseMountPoints()
 
 void ChrootLinuxDerivationBuilder::cleanupBuild(bool force)
 {
-    /* Making them again is fast enough if there are only a few. */
-    if (force && autoDelChroot && inputPaths.size() >= 200 && canKeepMountPoints()) {
+    if (force && autoDelChroot && inputPaths.size() >= minKeptMountPoints && canKeepMountPoints()) {
         static std::atomic<uint64_t> counter{0};
         auto dir = autoDelChroot->path();
         dir += fmt(".store-%d-%d", getpid(), counter++);
@@ -636,7 +692,7 @@ void ChrootLinuxDerivationBuilder::cleanupBuild(bool force)
         if (store->maybeParseStorePath(store->storeDir + "/" + dir.filename().string())
             /* It may exist, if a process with the same ID was killed. */
             && mkdir(dir.c_str(), 0700) == 0) {
-            MountPoints mountPoints{.dir = std::move(dir), .names = inputPaths};
+            MountPoints mountPoints{.dir = std::move(dir), .names = sharedInputPaths};
             AutoDelete delDir(mountPoints.dir);
             std::error_code ec;
             std::filesystem::rename(
@@ -845,6 +901,35 @@ void ChrootLinuxDerivationBuilder::startChild()
     userNamespaceSyncDone = true;
 }
 
+void ChrootLinuxDerivationBuilder::bindInputs(Descriptor chrootRootDirFd)
+{
+    auto chrootStoreDir = chrootRootDir / std::filesystem::path(store->storeDir).relative_path();
+    auto chrootStoreDirFd = valueOr(
+        openFileEnsureBeneathNoSymlinks(
+            chrootRootDirFd, OsCanonPath{CanonPath(store->storeDir)}, O_RDONLY | O_DIRECTORY | O_CLOEXEC),
+        NIX_THROW_NATIVE_SYS_ERROR_HANDLER("opening directory %s", PathFmt(chrootStoreDir)));
+    auto realStoreDirFd = valueOr(
+        openDirectory(store->getRealStoreDir(), FinalSymlink::Follow),
+        NIX_THROW_NATIVE_SYS_ERROR_HANDLER("opening directory %s", PathFmt(store->getRealStoreDir())));
+
+    auto inputMount = inputMounts.begin();
+    for (auto & path : inputPaths) {
+        auto how = *inputMount++;
+        if (how == InputMount::Skip)
+            continue;
+        if (!tryBindIn(
+                realStoreDirFd.get(),
+                chrootStoreDirFd.get(),
+                path.to_string().data(),
+                how == InputMount::HasMountPoint))
+            doBind(
+                store->toRealPath(path),
+                chrootRootDirFd,
+                std::filesystem::path(store->printStorePath(path)).relative_path(),
+                chrootRootDir);
+    }
+}
+
 void ChrootLinuxDerivationBuilder::enterChroot()
 {
     userNamespaceSync.writeSide = -1;
@@ -977,44 +1062,40 @@ void ChrootLinuxDerivationBuilder::enterChroot()
     /* Bind-mount all the directories from the "host"
        filesystem that we want in the chroot
        environment. */
-    AutoCloseFD chrootStoreDirFd;
-    for (auto & i : pathsInChroot) {
-        if (i.second.source == "/proc")
-            continue; // backwards compatibility
-
-        /* The inputs. There can be thousands of them. */
-        if (std::string_view path = i.first.native(); path.size() > store->storeDir.size() + 1
-                                                      && path.starts_with(store->storeDir)
-                                                      && path[store->storeDir.size()] == '/') {
-            auto name = path.substr(store->storeDir.size() + 1);
-            /* Not earlier, since something else could be mounted there. */
-            if (!chrootStoreDirFd)
-                chrootStoreDirFd = valueOr(
-                    openFileEnsureBeneathNoSymlinks(
-                        chrootRootDirFd.get(),
-                        OsCanonPath{CanonPath(store->storeDir)},
-                        O_RDONLY | O_DIRECTORY | O_CLOEXEC),
-                    NIX_THROW_NATIVE_SYS_ERROR_HANDLER("opening directory %s", PathFmt(chrootStoreDir)));
-            if (name.find('/') == name.npos
-                && tryBindIn(
-                    i.second.source, chrootStoreDirFd.get(), name.data(), mountPoints.contains(std::string(name))))
-                continue;
-        }
+    auto bindPath = [&](const std::filesystem::path & target, const ChrootPath & i) {
+        if (i.source == "/proc")
+            return; // backwards compatibility
 #if HAVE_EMBEDDED_SANDBOX_SHELL
-        if (i.second.source == "__embedded_sandbox_shell__") {
+        if (i.source == "__embedded_sandbox_shell__") {
             static constexpr unsigned char sh[] = {
 #  embed EMBEDDED_SANDBOX_SHELL_PATH
             };
-            auto dst = chrootRootDir / i.first.relative_path();
+            auto dst = chrootRootDir / target.relative_path();
             createDirs(dst.parent_path());
             writeFile(dst, std::string_view((const char *) sh, sizeof(sh)));
             chmod(dst, 0555);
         } else
 #endif
         {
-            doBind(i.second.source, chrootRootDirFd.get(), i.first.relative_path(), chrootRootDir, i.second.optional);
+            doBind(i.source, chrootRootDirFd.get(), target.relative_path(), chrootRootDir, i.optional);
         }
-    }
+    };
+
+    auto isInStoreDir = [&](const std::filesystem::path & target) {
+        return target.native().starts_with(store->storeDir + "/");
+    };
+
+    /* The store directory could be among them. */
+    for (auto & [target, i] : pathsInChroot)
+        if (!isInStoreDir(target))
+            bindPath(target, i);
+
+    bindInputs(chrootRootDirFd.get());
+
+    /* These could be inside of an input. */
+    for (auto & [target, i] : pathsInChroot)
+        if (isInStoreDir(target))
+            bindPath(target, i);
 
     /* Bind a new instance of procfs on /proc. */
     createDirs(chrootRootDir / "proc");

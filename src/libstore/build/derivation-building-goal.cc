@@ -367,10 +367,10 @@ Goal::Co<DerivationBuildingGoal::Result> DerivationBuildingGoal::tryToBuild()
 
     /* Determine the full set of input paths. */
 
-    StorePathSet inputPaths;
-    worker.store.computeFSClosure(drv->inputs, inputPaths);
+    auto inputPaths = std::make_shared<StorePathSet>();
+    worker.store.computeFSClosure(drv->inputs, *inputPaths);
 
-    debug("added input paths %s", concatMapStringsSep(", ", inputPaths, [&](auto & p) {
+    debug("added input paths %s", concatMapStringsSep(", ", *inputPaths, [&](auto & p) {
               return "'" + worker.store.printStorePath(p) + "'";
           }));
 
@@ -546,7 +546,7 @@ Goal::Co<DerivationBuildingGoal::Result> DerivationBuildingGoal::tryToBuild()
             case rpAccept:
                 /* Yes, it has started doing so.  Wait until we get
                    EOF from the hook. */
-                co_return co_await buildWithHook(inputPaths, initialOutputs, std::move(outputLocks));
+                co_return co_await buildWithHook(*inputPaths, initialOutputs, std::move(outputLocks));
             case rpDecline:
                 // We should do it ourselves.
                 co_return std::nullopt;
@@ -599,7 +599,7 @@ Goal::Co<DerivationBuildingGoal::Result> DerivationBuildingGoal::tryToBuild()
                 .builtOutputs = checkPathValidity(initialOutputs).second,
             }};
         } else {
-            co_return co_await buildWithHook(inputPaths, initialOutputs, std::move(outputLocks));
+            co_return co_await buildWithHook(*inputPaths, initialOutputs, std::move(outputLocks));
         }
     };
 
@@ -878,7 +878,7 @@ Goal::Co<DerivationBuildingGoal::Result> DerivationBuildingGoal::buildWithHook(
 
 Goal::Co<DerivationBuildingGoal::LocalBuildOutcome> DerivationBuildingGoal::buildLocally(
     LocalBuildCapability localBuildCap,
-    const StorePathSet & inputPaths,
+    std::shared_ptr<const StorePathSet> inputPaths,
     std::map<std::string, InitialOutput> & initialOutputs,
     const DerivationOptions<StorePath> & drvOptions,
     PathLocks outputLocks)
@@ -1021,7 +1021,7 @@ Goal::Co<DerivationBuildingGoal::LocalBuildOutcome> DerivationBuildingGoal::buil
             }
 
             try {
-                desugaredEnv = DesugaredEnv::create(worker.store, *drv, drvOptions, inputPaths);
+                desugaredEnv = DesugaredEnv::create(worker.store, *drv, drvOptions, *inputPaths);
             } catch (BuildError & e) {
                 outputLocks.unlock();
                 co_return std::move(e);
@@ -1033,7 +1033,7 @@ Goal::Co<DerivationBuildingGoal::LocalBuildOutcome> DerivationBuildingGoal::buil
                 .buildResult = buildResult,
                 .drv = *drv,
                 .drvOptions = drvOptions,
-                .inputPaths = inputPaths,
+                .sharedInputPaths = inputPaths,
                 .initialOutputs = initialOutputs,
                 .buildMode = buildMode,
                 .defaultPathsInChroot = std::move(defaultPathsInChroot),

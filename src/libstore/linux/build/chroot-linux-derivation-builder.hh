@@ -30,10 +30,20 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
      */
     std::optional<std::filesystem::path> cgroup;
 
+    enum struct InputMount : uint8_t {
+        New,
+        /**
+         * There already is something to mount it on.
+         */
+        HasMountPoint,
+        Skip,
+    };
+
     /**
-     * Inputs for which there already is a directory to mount them on.
+     * How to mount each of the `inputPaths`, in the same order. There can
+     * be thousands of them, so they are not in `pathsInChroot`.
      */
-    StringSet mountPoints;
+    std::vector<InputMount> inputMounts;
 
     /**
      * Use the mount points of a previous build.
@@ -63,11 +73,15 @@ struct ChrootLinuxDerivationBuilder : ChrootDerivationBuilder, LinuxDerivationBu
 
     void prepareUser() override;
 
+    void addInputsToSandbox() override;
+
     void prepareSandbox() override;
 
     void startChild() override;
 
     void enterChroot() override;
+
+    void bindInputs(Descriptor chrootRootDirFd);
 
     void setUser() override;
 

@@ -84,7 +84,7 @@ private:
         const StorePathSet & inputPaths, std::map<std::string, InitialOutput> & initialOutputs, PathLocks outputLocks);
     Co<LocalBuildOutcome> buildLocally(
         LocalBuildCapability localBuildCap,
-        const StorePathSet & inputPaths,
+        std::shared_ptr<const StorePathSet> inputPaths,
         std::map<std::string, InitialOutput> & initialOutputs,
         const DerivationOptions<StorePath> & drvOptions,
         PathLocks outputLocks);

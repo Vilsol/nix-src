@@ -862,8 +862,15 @@ struct LocalBuildingStore : BuildingStore
         /* What to make or delete. More than half of the number of inputs is not worth it. */
         size_t bestWork = wanted.size() / 2;
         for (auto i = kept->begin(); i != kept->end(); ++i) {
-            size_t common = std::ranges::count_if(wanted, [&](auto & p) { return i->names.contains(p); });
-            if (auto work = wanted.size() + i->names.size() - 2 * common; work < bestWork) {
+            size_t common = 0;
+            for (auto a = wanted.begin(), b = i->names->begin(); a != wanted.end() && b != i->names->end();)
+                if (auto order = *a <=> *b; order < 0)
+                    ++a;
+                else if (order > 0)
+                    ++b;
+                else
+                    ++common, ++a, ++b;
+            if (auto work = wanted.size() + i->names->size() - 2 * common; work < bestWork) {
                 best = i;
                 bestWork = work;
             }
