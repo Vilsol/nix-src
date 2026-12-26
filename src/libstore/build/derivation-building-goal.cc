@@ -316,6 +316,10 @@ Goal::Co<void> DerivationBuildingGoal::realiseInputs()
 {
     Goals waitees;
 
+    /* Before checking whether they are valid. Their references are safe
+       with them. */
+    worker.store.addTempRoots(drv->inputs);
+
     /* Copy the input sources from the eval store to the build
        store.
 
