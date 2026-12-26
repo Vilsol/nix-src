@@ -599,8 +599,10 @@ bool ChrootLinuxDerivationBuilder::canKeepMountPoints()
     /* The builder must not have been able to change the directory (it
        belongs to root and is sticky), nor to give a file descriptor for
        it to somebody else, who could then look into another sandbox. So
-       it must not have anything in common with the outside but the store. */
+       it must not have anything in common with the outside but the store.
+       A pre-build hook may already have put something into it. */
     return buildUser && buildUser->getUIDCount() == 1 && derivationType.isSandboxed() && buildMode == bmNormal
+           && localSettings.preBuildHook == ""
            && std::ranges::all_of(pathsInChroot, [&](auto & i) {
                   /* Nor may there be a mount over the directory or inside of
                      an input, or anything else than usual. */
@@ -685,12 +687,16 @@ void ChrootLinuxDerivationBuilder::reuseMountPoints()
     } catch (std::exception & e) {
         debug("cannot use the mount points in %s: %s", PathFmt(spare->dir), e.what());
         std::ranges::replace(inputMounts, InputMount::HasMountPoint, InputMount::New);
-        spare->mounts.close();
-        deletePath(spare->dir);
-        deletePath(chrootStoreDir);
-        createDir(chrootStoreDir);
-        chmod(chrootStoreDir, 01775);
-        chown(chrootStoreDir, 0, buildUser->getGID());
+        if (!pathExists(spare->storeDir())) {
+            /* Move it back, since the builder may have left something
+               that cannot be deleted. */
+            mkdir(spare->dir.c_str(), 0700);
+            std::filesystem::rename(chrootStoreDir, spare->storeDir());
+            createDir(chrootStoreDir);
+            chmod(chrootStoreDir, 01775);
+            chown(chrootStoreDir, 0, buildUser->getGID());
+        }
+        store->deleteInBackground(std::move(spare->dir), std::move(spare->mounts));
     }
 }
 
