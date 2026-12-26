@@ -168,12 +168,11 @@ struct AsyncPathWriterImpl : AsyncPathWriter
     {
         auto hash = hashString(HashAlgorithm::SHA256, contents);
 
-        auto storePath = store->makeFixedOutputPathFromCA(
-            name,
-            TextInfo{
-                .hash = hash,
-                .references = references,
-            });
+        ContentAddressWithReferences ca = TextInfo{
+            .hash = hash,
+            .references = std::move(references),
+        };
+        auto storePath = store->makeFixedOutputPathFromCA(name, ca);
 
         /* In read-only mode, only compute the store path; don't
            write anything. */
@@ -186,7 +185,7 @@ struct AsyncPathWriterImpl : AsyncPathWriter
                 .storePath = storePath,
                 .contents = std::move(contents),
                 .hash = hash,
-                .references = std::move(references),
+                .references = std::move(std::get<TextInfo>(ca.raw).references),
                 .repair = repair,
                 .provenance = provenance,
             });
